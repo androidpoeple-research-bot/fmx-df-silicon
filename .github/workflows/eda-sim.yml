@@ -56,7 +56,8 @@ jobs:
         run: |
           mkdir -p out
           verilator --binary --timing --trace-fst \
-            -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNOPTFLAT -Wno-BLKSEQ -Wno-INITIALDLY -Wno-LATCH \
+            --top-module tb_fmx_family --timescale 1ns/1ps \
+            -Wno-TIMESCALEMOD -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNOPTFLAT -Wno-BLKSEQ -Wno-INITIALDLY -Wno-LATCH \
             -GTIER=${{ matrix.tier }} -GSCEN=${{ matrix.scen }} -GVCD_OUT='"out/${{ matrix.label }}.fst"' \
             --Mdir build_verilator \
             rtl/fmx_df_family.v tb/tb_fmx_family.v
@@ -102,10 +103,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install Yosys and Berkeley ABC
+      - name: Install Yosys
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq yosys berkeley-abc curl
+          sudo apt-get install -y -qq yosys curl
 
       - name: Run Yosys + ABC CMOS2 baseline synthesis
         run: |
