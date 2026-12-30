@@ -3,6 +3,12 @@ name: FMX-DF Cloud EDA Simulation & Synthesis
 on:
   push:
     branches: [main]
+  pull_request:
+    paths:
+      - "rtl/**"
+      - "tb/**"
+      - "scripts/**"
+      - ".github/workflows/eda-sim.yml"
   workflow_dispatch:
     inputs:
       run_synth:
@@ -18,6 +24,7 @@ jobs:
   sim:
     name: Sim (${{ matrix.label }})
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -74,6 +81,11 @@ jobs:
           python3 scripts/vcd_toggle.py out/${{ matrix.label }}.vcd 200 | tee out/${{ matrix.label }}_toggles.log
           rm -f out/${{ matrix.label }}.vcd out/sim.vvp
 
+      - name: Enforce simulation contract ratchets
+        run: |
+          python3 scripts/verify_gates.py --sim "${{ matrix.label }}" "out/${{ matrix.label }}_verilator.log"
+          python3 scripts/verify_gates.py --sim "${{ matrix.label }}" "out/${{ matrix.label }}_iverilog.log"
+
       - name: Write step summary
         run: |
           {
@@ -93,8 +105,9 @@ jobs:
 
   synth:
     name: Synth (${{ matrix.top }})
-    if: ${{ github.event_name == 'push' || inputs.run_synth }}
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_synth }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -119,7 +132,10 @@ jobs:
             ltp -noff
           " | tee out/${{ matrix.top }}_cmos2.log
 
-      - name: Run Yosys + Nangate45 standard-cell synthesis (real area & timing)
+      - name: Enforce CMOS2 synthesis ratchets
+        run: python3 scripts/verify_gates.py --synth "${{ matrix.top }}" "out/${{ matrix.top }}_cmos2.log"
+
+      - name: Run Yosys + Nangate45 standard-cell synthesis (real area)
         run: |
           LIB_URL="https://raw.githubusercontent.com/The-OpenROAD-Project/OpenROAD-flow-scripts/master/flow/platforms/nangate45/lib/NangateOpenCellLibrary_typical.lib"
           if curl -fsSL --retry 3 "$LIB_URL" -o /tmp/nangate45.lib; then
@@ -127,7 +143,7 @@ jobs:
               read_verilog rtl/fmx_df_family.v;
               synth -top ${{ matrix.top }} -flatten -noabc;
               dfflibmap -liberty /tmp/nangate45.lib;
-              abc -liberty /tmp/nangate45.lib -D 2000;
+              abc -fast -liberty /tmp/nangate45.lib;
               stat -liberty /tmp/nangate45.lib
             " | tee out/${{ matrix.top }}_nangate45.log
           else

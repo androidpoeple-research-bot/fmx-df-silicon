@@ -1,0 +1,35 @@
+name: Repo Gates & Verilator Lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene-and-lint:
+    name: Hygiene, SHA-Pinning & Verilator Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Run repository hygiene and supply-chain gates
+        run: python3 scripts/verify_gates.py --hygiene
+
+      - name: Install Verilator
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq verilator
+
+      - name: Lint all three RTL tiers (Nano / Pro / Ultra)
+        run: |
+          for top in fmx_nano fmx_pro fmx_ultra; do
+            echo "=== Verilator lint: $top ==="
+            verilator --lint-only --top-module "$top" \
+              -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNOPTFLAT -Wno-BLKSEQ -Wno-INITIALDLY -Wno-LATCH \
+              rtl/fmx_df_family.v
+          done

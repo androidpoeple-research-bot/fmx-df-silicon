@@ -1,0 +1,15 @@
+# Enforce LF line endings across all text and source files
+* text=auto eol=lf
+
+*.v text eol=lf
+*.sv text eol=lf
+*.vh text eol=lf
+*.py text eol=lf
+*.ys text eol=lf
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.fst binary
+*.vcd text eol=lf
