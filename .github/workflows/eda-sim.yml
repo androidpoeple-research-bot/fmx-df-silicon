@@ -176,20 +176,28 @@ jobs:
           SYNTH_TOP: ${{ matrix.top }}
         run: |
           LIB_URL="https://raw.githubusercontent.com/The-OpenROAD-Project/OpenROAD-flow-scripts/master/flow/platforms/nangate45/lib/NangateOpenCellLibrary_typical.lib"
-          if curl -fsSL --retry 3 "$LIB_URL" -o /tmp/nangate45.lib; then
-            yosys -p "
-              read_verilog rtl/fmx_df_family.v;
-              synth -top ${SYNTH_TOP} -flatten -noabc;
-              dfflibmap -liberty /tmp/nangate45.lib;
-              abc -fast -liberty /tmp/nangate45.lib;
-              stat -liberty /tmp/nangate45.lib;
-              write_blif /tmp/${SYNTH_TOP}_nangate45.blif
-            " | tee "out/${SYNTH_TOP}_nangate45.log"
-            yosys-abc -c "read_lib /tmp/nangate45.lib; read_blif /tmp/${SYNTH_TOP}_nangate45.blif; topo; stime" | tee "out/${SYNTH_TOP}_sta.log"
-            rm -f "/tmp/${SYNTH_TOP}_nangate45.blif"
-          else
-            echo "Nangate45 library download skipped (network unavailable)" | tee "out/${SYNTH_TOP}_nangate45.log"
-          fi
+          curl -fsSL --retry 3 "$LIB_URL" -o /tmp/nangate45.lib
+          printf 'strash\ndretime\nmap\ntopo\nstime\n' > /tmp/abc_sta.script
+          yosys -p "
+            read_verilog rtl/fmx_df_family.v;
+            synth -top ${SYNTH_TOP} -flatten -noabc;
+            dfflibmap -liberty /tmp/nangate45.lib;
+            abc -liberty /tmp/nangate45.lib -script /tmp/abc_sta.script;
+            stat -liberty /tmp/nangate45.lib
+          " | tee "out/${SYNTH_TOP}_nangate45.log"
+          python3 - "out/${SYNTH_TOP}_nangate45.log" "out/${SYNTH_TOP}_sta.log" << 'EOF'
+          import re, sys
+          log_text = open(sys.argv[1], encoding="utf-8", errors="ignore").read()
+          m = re.findall(r"Delay\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*ps", log_text)
+          if not m:
+              sys.stderr.write("ERROR: ABC stime did not report Delay in ps\n")
+              sys.exit(1)
+          delay_ps = float(m[-1])
+          fmax_mhz = 1e6 / delay_ps
+          summary = f"Nangate45 45nm ABC STA: Delay = {delay_ps:.2f} ps | Raw Comb Fmax = {fmax_mhz:.1f} MHz\n"
+          open(sys.argv[2], "w", encoding="utf-8").write(summary)
+          print(summary, end="")
+          EOF
 
       - name: Write synthesis summary
         env:
@@ -198,7 +206,8 @@ jobs:
           {
             echo "### Synthesis & STA: ${SYNTH_TOP}"
             echo '```text'
-            grep -E "Number of cells:|Chip area for module|Longest topological path|Delay =" "out/${SYNTH_TOP}_cmos2.log" "out/${SYNTH_TOP}_nangate45.log" "out/${SYNTH_TOP}_sta.log" || true
+            grep -E "Number of cells:|Chip area for module|Longest topological path" "out/${SYNTH_TOP}_cmos2.log" "out/${SYNTH_TOP}_nangate45.log" || true
+            cat "out/${SYNTH_TOP}_sta.log"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
