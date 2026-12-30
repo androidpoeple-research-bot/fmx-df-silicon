@@ -8,11 +8,11 @@ on:
       - "rtl/**"
       - "tb/**"
       - "scripts/**"
-      - ".github/workflows/eda-sim.yml"
+      - ".github/workflows/**"
   workflow_dispatch:
     inputs:
       run_synth:
-        description: "Run Yosys/ABC CMOS2 + Nangate45 synthesis"
+        description: "Run Yosys/ABC CMOS2 + Nangate45 synthesis & STA"
         required: false
         default: true
         type: boolean
@@ -21,6 +21,36 @@ permissions:
   contents: read
 
 jobs:
+  static-checks:
+    name: Static Checks (YAML + RTL + Python)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Run actionlint + shellcheck on workflow YAML
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck curl
+          curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash -o /tmp/dl-actionlint.sh
+          bash /tmp/dl-actionlint.sh latest /tmp
+          /tmp/actionlint -color
+
+      - name: Run Python script syntax checks
+        run: python3 -m py_compile scripts/*.py
+
+      - name: Run Verilator & Yosys hierarchy static lint on all 3 tiers
+        run: |
+          sudo apt-get install -y -qq verilator yosys
+          for top in fmx_nano fmx_pro fmx_ultra; do
+            echo "=== Static lint: ${top} ==="
+            verilator --lint-only --top-module "${top}" \
+              -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNOPTFLAT -Wno-BLKSEQ -Wno-INITIALDLY -Wno-LATCH \
+              rtl/fmx_df_family.v
+            yosys -q -p "read_verilog rtl/fmx_df_family.v; hierarchy -check -top ${top}"
+          done
+
   sim:
     name: Sim (${{ matrix.label }})
     runs-on: ubuntu-latest
@@ -60,36 +90,46 @@ jobs:
           sudo apt-get install -y -qq verilator iverilog
 
       - name: Run Verilator simulation with FST waveform
+        env:
+          SIM_LABEL: ${{ matrix.label }}
+          SIM_TIER: ${{ matrix.tier }}
+          SIM_SCEN: ${{ matrix.scen }}
         run: |
           mkdir -p out
           verilator --binary --timing --trace-fst \
             --top-module tb_fmx_family --timescale 1ns/1ps \
             -Wno-TIMESCALEMOD -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNOPTFLAT -Wno-BLKSEQ -Wno-INITIALDLY -Wno-LATCH \
-            -GTIER=${{ matrix.tier }} -GSCEN=${{ matrix.scen }} -GVCD_OUT='"out/${{ matrix.label }}.fst"' \
+            "-GTIER=${SIM_TIER}" "-GSCEN=${SIM_SCEN}" "-GVCD_OUT=\"out/${SIM_LABEL}.fst\"" \
             --Mdir build_verilator \
             rtl/fmx_df_family.v tb/tb_fmx_family.v
-          ./build_verilator/Vtb_fmx_family | tee out/${{ matrix.label }}_verilator.log
-          grep -q "Retired=200" out/${{ matrix.label }}_verilator.log
-          grep -q "OOB=0" out/${{ matrix.label }}_verilator.log
+          ./build_verilator/Vtb_fmx_family | tee "out/${SIM_LABEL}_verilator.log"
+          grep -q "Retired=200" "out/${SIM_LABEL}_verilator.log"
+          grep -q "OOB=0" "out/${SIM_LABEL}_verilator.log"
 
       - name: Run Icarus Verilog + exact active-window VCD toggle audit
+        env:
+          SIM_LABEL: ${{ matrix.label }}
+          SIM_TIER: ${{ matrix.tier }}
+          SIM_SCEN: ${{ matrix.scen }}
         run: |
           iverilog -g2005 \
-            -Ptb_fmx_family.TIER=${{ matrix.tier }} \
-            -Ptb_fmx_family.SCEN=${{ matrix.scen }} \
-            -Ptb_fmx_family.VCD_OUT='"out/${{ matrix.label }}.vcd"' \
+            "-Ptb_fmx_family.TIER=${SIM_TIER}" \
+            "-Ptb_fmx_family.SCEN=${SIM_SCEN}" \
+            "-Ptb_fmx_family.VCD_OUT=\"out/${SIM_LABEL}.vcd\"" \
             -o out/sim.vvp rtl/fmx_df_family.v tb/tb_fmx_family.v
-          vvp out/sim.vvp | tee out/${{ matrix.label }}_iverilog.log
-          python3 scripts/vcd_toggle.py out/${{ matrix.label }}.vcd 200 | tee out/${{ matrix.label }}_toggles.log
-          rm -f out/${{ matrix.label }}.vcd out/sim.vvp
+          vvp out/sim.vvp | tee "out/${SIM_LABEL}_iverilog.log"
+          python3 scripts/vcd_toggle.py "out/${SIM_LABEL}.vcd" 200 | tee "out/${SIM_LABEL}_toggles.log"
+          rm -f "out/${SIM_LABEL}.vcd" out/sim.vvp
 
       - name: Write step summary
+        env:
+          SIM_LABEL: ${{ matrix.label }}
         run: |
           {
-            echo "### ${{ matrix.label }}"
+            echo "### ${SIM_LABEL}"
             echo '```text'
-            cat out/${{ matrix.label }}_verilator.log
-            cat out/${{ matrix.label }}_toggles.log
+            cat "out/${SIM_LABEL}_verilator.log"
+            cat "out/${SIM_LABEL}_toggles.log"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -101,7 +141,7 @@ jobs:
           retention-days: 14
 
   synth:
-    name: Synth (${{ matrix.top }})
+    name: Synth & STA (${{ matrix.top }})
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_synth }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -119,37 +159,46 @@ jobs:
           sudo apt-get install -y -qq yosys curl
 
       - name: Run Yosys + ABC CMOS2 baseline synthesis
+        env:
+          SYNTH_TOP: ${{ matrix.top }}
         run: |
           mkdir -p out
           yosys -p "
             read_verilog rtl/fmx_df_family.v;
-            synth -top ${{ matrix.top }} -flatten -noabc;
+            synth -top ${SYNTH_TOP} -flatten -noabc;
             abc -fast -g cmos2;
             stat;
             ltp -noff
-          " | tee out/${{ matrix.top }}_cmos2.log
+          " | tee "out/${SYNTH_TOP}_cmos2.log"
 
-      - name: Run Yosys + Nangate45 standard-cell synthesis (real area)
+      - name: Run Yosys + Nangate45 standard-cell synthesis & static timing (ps / MHz)
+        env:
+          SYNTH_TOP: ${{ matrix.top }}
         run: |
           LIB_URL="https://raw.githubusercontent.com/The-OpenROAD-Project/OpenROAD-flow-scripts/master/flow/platforms/nangate45/lib/NangateOpenCellLibrary_typical.lib"
           if curl -fsSL --retry 3 "$LIB_URL" -o /tmp/nangate45.lib; then
             yosys -p "
               read_verilog rtl/fmx_df_family.v;
-              synth -top ${{ matrix.top }} -flatten -noabc;
+              synth -top ${SYNTH_TOP} -flatten -noabc;
               dfflibmap -liberty /tmp/nangate45.lib;
               abc -fast -liberty /tmp/nangate45.lib;
-              stat -liberty /tmp/nangate45.lib
-            " | tee out/${{ matrix.top }}_nangate45.log
+              stat -liberty /tmp/nangate45.lib;
+              write_blif /tmp/${SYNTH_TOP}_nangate45.blif
+            " | tee "out/${SYNTH_TOP}_nangate45.log"
+            yosys-abc -c "read_lib /tmp/nangate45.lib; read_blif /tmp/${SYNTH_TOP}_nangate45.blif; topo; stime" | tee "out/${SYNTH_TOP}_sta.log"
+            rm -f "/tmp/${SYNTH_TOP}_nangate45.blif"
           else
-            echo "Nangate45 library download skipped (network unavailable)" | tee out/${{ matrix.top }}_nangate45.log
+            echo "Nangate45 library download skipped (network unavailable)" | tee "out/${SYNTH_TOP}_nangate45.log"
           fi
 
       - name: Write synthesis summary
+        env:
+          SYNTH_TOP: ${{ matrix.top }}
         run: |
           {
-            echo "### Synthesis: ${{ matrix.top }}"
+            echo "### Synthesis & STA: ${SYNTH_TOP}"
             echo '```text'
-            grep -E "Number of cells:|Chip area for module|Longest topological path" out/${{ matrix.top }}_cmos2.log out/${{ matrix.top }}_nangate45.log || true
+            grep -E "Number of cells:|Chip area for module|Longest topological path|Delay =" "out/${SYNTH_TOP}_cmos2.log" "out/${SYNTH_TOP}_nangate45.log" "out/${SYNTH_TOP}_sta.log" || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
