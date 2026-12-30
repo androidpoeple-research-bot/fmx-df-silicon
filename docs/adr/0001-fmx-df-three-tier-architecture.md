@@ -24,5 +24,5 @@ Key microarchitectural choices:
 ## Consequences
 
 - Software compiled for `FMX-Nano` runs unchanged across `FMX-Pro` and `FMX-Ultra`.
-- Cloud CI (`eda-sim.yml` + `scripts/verify_gates.py`) enforces monotonic ratchets on IPC, `OOB == 0`, CMOS2 cell count, and topological depth across all three tiers on every PR.
-- Future frequency optimization for `FMX-Ultra` (currently `ltp = 137` due to 16-slot arbitration + AGU + L1 tag check in S1) will require splitting S1 into a dedicated tag-lookup pipeline stage in a follow-up ADR.
+- Cloud CI (`.github/workflows/eda-sim.yml`) verifies all 7 architectural simulation scenarios (Verilator FST + Icarus toggle audit) and runs 3-tier Yosys CMOS2 + Nangate45 standard-cell synthesis on every change.
+- Future frequency optimization for `FMX-Ultra` (currently `ltp = 137` due to 16-slot arbitration + AGU + L1 tag check in S1) will split S1 into a dedicated tag-lookup pipeline stage in a follow-up ADR.
