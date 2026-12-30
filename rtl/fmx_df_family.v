@@ -129,6 +129,12 @@ module fmx_df_family #(
     reg [15:0] s4_addr0;
     reg        s4_oob0;
 
+    // Stage 1A -> 1B L1 Tag-Lookup Pipeline Register (Ultra)
+    reg        l1q_v;
+    reg [15:0] l1q_addr;
+    reg [4:0]  l1q_rd;
+    reg        l1q_oob;
+
     // =========================================================================
     // Mature-Node-Friendly Balanced 4-Cycle MUL/MAC (Split 8-bit Partial Products!)
     // Keeps combinational cone super shallow for 28nm GHz AND 90nm/130nm compatibility!
@@ -224,7 +230,7 @@ module fmx_df_family #(
             wire writes_rd = (op_g != OP_NOP) && (op_g != OP_STORE) && (op_g != OP_BNE);
             wire base_ok   = (op_g != OP_LOAD) || !alu_inflight[rs1_g];
             wire unit_ok   = (op_g != OP_DIV)  || !div_inflight;
-            wire bus_ok    = (op_g != OP_LOAD) || bus_req_ready;
+            wire bus_ok    = (op_g != OP_LOAD) || (!bus_req_valid || bus_req_ready);
             assign slot_ready[g] = slot_valid[g] && !irq_stall && !branch_flush
                 && (!need_rs1 || reg_ready[rs1_g])
                 && (!need_rs2 || reg_ready[rs2_g])
@@ -233,13 +239,7 @@ module fmx_df_family #(
         end
     endgenerate
 
-    reg [4:0] free_cnt;
     integer s;
-    always @(*) begin
-        free_cnt = 5'd0;
-        for (s = 0; s < WIN_SLOTS; s = s + 1) if (!slot_valid[s]) free_cnt = free_cnt + 5'd1;
-    end
-    assign fetch_ready = (free_cnt >= 5'd2) && !trap_oob && !irq_stall && !branch_flush && !br_mispred;
 
     function can_pair;
         input [31:0] inst0;
@@ -258,23 +258,55 @@ module fmx_df_family #(
         end
     endfunction
 
-    reg       iss0_en, iss1_en;
-    reg [3:0] iss0_idx, iss1_idx;
+    // Split-Bank 8+8 Dual-Issue Arbiter for 16-slot Ultra (Bank 0: 0..7, Bank 1: 8..15)
+    // Matches Nano/Pro 8-slot timing depth while scanning all 8 Bank-1 slots for pairing!
+    reg       b0_en, b1_en, iss0_en, iss1_en;
+    reg [3:0] b0_idx, b1_idx, iss0_idx, iss1_idx;
     always @(*) begin
+        b0_en = 1'b0; b0_idx = 4'd0;
+        b1_en = 1'b0; b1_idx = 4'd8;
         iss0_en = 1'b0; iss0_idx = 4'd0;
         iss1_en = 1'b0; iss1_idx = 4'd0;
-        for (s = 0; s < WIN_SLOTS; s = s + 1) begin
-            if (!iss0_en && slot_ready[s]) begin
-                iss0_en  = 1'b1;
-                iss0_idx = s[3:0];
+        if (WIN_SLOTS == 16) begin
+            for (s = 0; s < 8; s = s + 1) begin
+                if (!b0_en && slot_ready[s]) begin
+                    b0_en  = 1'b1;
+                    b0_idx = s[3:0];
+                end
             end
-        end
-        if (iss0_en) begin
+            for (s = 8; s < 16; s = s + 1) begin
+                if (!b1_en && slot_ready[s]) begin
+                    b1_en  = 1'b1;
+                    b1_idx = s[3:0];
+                end
+            end
+            if (b0_en) begin
+                iss0_en  = 1'b1;
+                iss0_idx = b0_idx;
+                for (s = 8; s < 16; s = s + 1) begin
+                    if (!iss1_en && slot_ready[s] && can_pair(slot_inst[b0_idx], slot_inst[s])) begin
+                        iss1_en  = 1'b1;
+                        iss1_idx = s[3:0];
+                    end
+                end
+            end else if (b1_en) begin
+                iss0_en  = 1'b1;
+                iss0_idx = b1_idx;
+            end
+        end else begin
             for (s = 0; s < WIN_SLOTS; s = s + 1) begin
-                if (!iss1_en && slot_ready[s] && (s[3:0] != iss0_idx) &&
-                    can_pair(slot_inst[iss0_idx], slot_inst[s])) begin
-                    iss1_en  = 1'b1;
-                    iss1_idx = s[3:0];
+                if (!iss0_en && slot_ready[s]) begin
+                    iss0_en  = 1'b1;
+                    iss0_idx = s[3:0];
+                end
+            end
+            if (iss0_en) begin
+                for (s = 0; s < WIN_SLOTS; s = s + 1) begin
+                    if (!iss1_en && slot_ready[s] && (s[3:0] != iss0_idx) &&
+                        can_pair(slot_inst[iss0_idx], slot_inst[s])) begin
+                        iss1_en  = 1'b1;
+                        iss1_idx = s[3:0];
+                    end
                 end
             end
         end
@@ -289,7 +321,7 @@ module fmx_df_family #(
     wire [15:0] early_addr = rf[iss0_inst[22:18]][15:0] + {3'd0, iss0_inst[12:0]};
     wire        early_oob  = iss0_is_ld && (early_addr >= arena_limit);
 
-    // Optional Ultra 4-Line 64B Burst L1 Hit Check
+    // Optional Ultra 4-Line 64B Burst L1 Hit Check (Stage 1B: registered l1q_addr)
     reg        l1_hit;
     reg [1:0]  l1_hit_way;
     integer w;
@@ -297,27 +329,41 @@ module fmx_df_family #(
         l1_hit = 1'b0; l1_hit_way = 2'd0;
         if (ENABLE_L1_DMA != 0) begin
             for (w = 0; w < 4; w = w + 1) begin
-                if (l1_valid[w] && l1_tag[w] == early_addr[15:4]) begin
+                if (l1_valid[w] && l1_tag[w] == l1q_addr[15:4]) begin
                     l1_hit = 1'b1;
                     l1_hit_way = w[1:0];
                 end
             end
         end
     end
-    wire [31:0] l1_hit_data = (ENABLE_L1_DMA != 0) ? l1_data[{l1_hit_way, early_addr[3:0]}] : 32'd0;
+    wire [31:0] l1_hit_data = (ENABLE_L1_DMA != 0) ? l1_data[{l1_hit_way, l1q_addr[3:0]}] : 32'd0;
+    wire        bus_can_issue = !bus_req_valid || bus_req_ready;
+    wire        l1q_miss_req  = (ENABLE_L1_DMA != 0) && l1q_v && !l1q_oob && !l1_hit;
+    wire        l1q_stall     = l1q_miss_req && !bus_can_issue;
 
     reg [3:0] f0_idx, f1_idx;
     reg       f0_ok, f1_ok;
     always @(*) begin
         f0_ok = 1'b0; f0_idx = 4'd0;
         f1_ok = 1'b0; f1_idx = 4'd0;
-        for (s = 0; s < WIN_SLOTS; s = s + 1) begin
-            if (!slot_valid[s]) begin
-                if (!f0_ok) begin f0_ok = 1'b1; f0_idx = s[3:0]; end
-                else if (!f1_ok) begin f1_ok = 1'b1; f1_idx = s[3:0]; end
+        if (WIN_SLOTS == 16) begin
+            for (s = 0; s < 8; s = s + 1) begin
+                if (!slot_valid[s] && !f0_ok) begin f0_ok = 1'b1; f0_idx = s[3:0]; end
+            end
+            for (s = 8; s < 16; s = s + 1) begin
+                if (!slot_valid[s] && !f1_ok) begin f1_ok = 1'b1; f1_idx = s[3:0]; end
+            end
+
+        end else begin
+            for (s = 0; s < WIN_SLOTS; s = s + 1) begin
+                if (!slot_valid[s]) begin
+                    if (!f0_ok) begin f0_ok = 1'b1; f0_idx = s[3:0]; end
+                    else if (!f1_ok) begin f1_ok = 1'b1; f1_idx = s[3:0]; end
+                end
             end
         end
     end
+    assign fetch_ready = f0_ok && f1_ok && !trap_oob && !irq_stall && !branch_flush && !br_mispred;
 
     // =========================================================================
     // STAGE 3: Dual ALU + 1-Cycle ROL + Store Bounds Check
@@ -409,6 +455,7 @@ module fmx_df_family #(
             branch_flush <= 1'b0; mispred_cnt <= 32'd0; br_idx_cnt <= 4'd0;
             s2_v0 <= 0; s2_v1 <= 0; s2_pred0 <= 0; s3_v0 <= 0; s3_v1 <= 0; s3_pred0 <= 0;
             s4_v0 <= 0; s4_v1 <= 0;
+            l1q_v <= 1'b0; l1q_addr <= 16'd0; l1q_rd <= 5'd0; l1q_oob <= 1'b0;
             mul_s1_v <= 0; mul_s2_v <= 0; mul_s3_v <= 0;
             div_busy <= 0; div_done_v <= 0; div_cnt <= 0;
             fpu_s1_v <= 0; fpu_s2_v <= 0; fpu_s3_v <= 0;
@@ -417,8 +464,10 @@ module fmx_df_family #(
             trap_oob <= 0; retired_cnt <= 0; cycle_cnt <= 0;
         end else if (!trap_oob) begin
             cycle_cnt      <= cycle_cnt + 32'd1;
-            bus_req_valid  <= 1'b0;
-            bus_req_is_dma <= 1'b0;
+            if (bus_req_ready) begin
+                bus_req_valid  <= 1'b0;
+                bus_req_is_dma <= 1'b0;
+            end
             bus_st_valid   <= 1'b0;
             irq_ack        <= 1'b0;
             div_done_v     <= 1'b0;
@@ -455,37 +504,60 @@ module fmx_df_family #(
                 end
             end
 
-            // STAGE 1: Early AGU + Optional 64B Burst L1 / DMA / Prefetch
+            // STAGE 1B (Ultra): Registered L1 Tag Lookup + Hit Retire / Miss Launch
+            if ((ENABLE_L1_DMA != 0) && l1q_v) begin
+                if (l1q_oob) begin
+                    trap_oob <= 1'b1;
+                    l1q_v    <= 1'b0;
+                end else if (l1_hit) begin
+                    rf[l1q_rd]        <= l1_hit_data;
+                    reg_ready[l1q_rd] <= 1'b1;
+                    ret_inc = ret_inc + 3'd1;
+                    l1q_v             <= 1'b0;
+                    if (l1q_addr[3:0] >= 4'd8 && l1q_addr[15:4] != pf_last_line) begin
+                        pf_last_line   <= l1q_addr[15:4];
+                        pf_pending     <= 1'b1;
+                        pf_target_line <= l1q_addr[15:4] + 12'd1;
+                    end
+                end else if (bus_can_issue) begin
+                    bus_req_valid  <= 1'b1;
+                    bus_req_addr   <= {l1q_addr[15:4], 4'd0};
+                    bus_req_is_dma <= 1'b0;
+                    bus_req_rd     <= l1q_rd;
+                    bus_req_woff   <= l1q_addr[3:0];
+                    pf_last_line   <= l1q_addr[15:4];
+                    pf_pending     <= 1'b1;
+                    pf_target_line <= l1q_addr[15:4] + 12'd1;
+                    l1q_v          <= 1'b0;
+                end
+            end
+
+            // STAGE 1A: Early AGU + Dispatch (Ultra splits L1 lookup into Stage 1B)
             if (!br_mispred) begin
                 if (iss0_is_ld) begin
-                    slot_valid[iss0_idx] <= 1'b0;
                     s2_v0 <= 1'b0;
-                    if (early_oob) begin
-                        trap_oob <= 1'b1;
-                    end else if ((ENABLE_L1_DMA != 0) && l1_hit) begin
-                        rf[iss0_inst[27:23]] <= l1_hit_data;
-                        ret_inc = ret_inc + 3'd1;
-                        if (early_addr[3:0] >= 4'd8 && early_addr[15:4] != pf_last_line) begin
-                            pf_last_line   <= early_addr[15:4];
-                            pf_pending     <= 1'b1;
-                            pf_target_line <= early_addr[15:4] + 12'd1;
-                        end
-                    end else begin
-                        bus_req_valid  <= 1'b1;
-                        bus_req_addr   <= (ENABLE_L1_DMA != 0) ? {early_addr[15:4], 4'd0} : early_addr;
-                        bus_req_is_dma <= 1'b0;
-                        bus_req_rd     <= iss0_inst[27:23];
-                        bus_req_woff   <= early_addr[3:0];
-                        reg_ready[iss0_inst[27:23]] <= 1'b0;
+                    if (!l1q_stall) begin
+                        slot_valid[iss0_idx] <= 1'b0;
                         if (ENABLE_L1_DMA != 0) begin
-                            pf_last_line   <= early_addr[15:4];
-                            pf_pending     <= 1'b1;
-                            pf_target_line <= early_addr[15:4] + 12'd1;
+                            l1q_v    <= 1'b1;
+                            l1q_addr <= early_addr;
+                            l1q_rd   <= iss0_inst[27:23];
+                            l1q_oob  <= early_oob;
+                            reg_ready[iss0_inst[27:23]] <= 1'b0;
+                        end else if (early_oob) begin
+                            trap_oob <= 1'b1;
+                        end else begin
+                            bus_req_valid  <= 1'b1;
+                            bus_req_addr   <= early_addr;
+                            bus_req_is_dma <= 1'b0;
+                            bus_req_rd     <= iss0_inst[27:23];
+                            bus_req_woff   <= early_addr[3:0];
+                            reg_ready[iss0_inst[27:23]] <= 1'b0;
                         end
                     end
                 end else begin
-                    if (ENABLE_L1_DMA != 0) begin
-                        if (dma_busy && bus_req_ready) begin
+                    if ((ENABLE_L1_DMA != 0) && !l1q_miss_req) begin
+                        if (dma_busy && bus_can_issue) begin
                             bus_req_valid  <= 1'b1;
                             bus_req_addr   <= {dma_cur_base[15:4], 4'd0};
                             bus_req_is_dma <= 1'b1;
@@ -494,7 +566,7 @@ module fmx_df_family #(
                             end else begin
                                 dma_cur_base <= dma_cur_base + 16'd16; dma_rem_words <= dma_rem_words - 6'd16;
                             end
-                        end else if (pf_pending && bus_req_ready && ({pf_target_line, 4'd0} < arena_limit)) begin
+                        end else if (pf_pending && bus_can_issue && ({pf_target_line, 4'd0} < arena_limit)) begin
                             bus_req_valid  <= 1'b1;
                             bus_req_addr   <= {pf_target_line, 4'd0};
                             bus_req_is_dma <= 1'b1;
