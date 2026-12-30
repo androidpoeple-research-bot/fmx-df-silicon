@@ -1,0 +1,227 @@
+name: FMX-DF OpenROAD Post-Route PnR Signoff (Nangate45)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: "Target core tier to run full RTL-to-GDSII PnR"
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - fmx_nano
+          - fmx_pro
+          - fmx_ultra
+      clk_period_ns:
+        description: "Target clock period in ns (Nangate45, e.g. 2.0 = 500 MHz)"
+        required: false
+        default: "2.0"
+        type: string
+      core_utilization:
+        description: "Core floorplan utilization percentage (e.g. 40)"
+        required: false
+        default: "40"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Resolve PnR Matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tops: ${{ steps.set-matrix.outputs.tops }}
+    steps:
+      - name: Compute target core list
+        id: set-matrix
+        env:
+          INPUT_TIER: ${{ inputs.tier }}
+        run: |
+          if [ "${INPUT_TIER}" = "all" ]; then
+            echo 'tops=["fmx_nano","fmx_pro","fmx_ultra"]' >> "$GITHUB_OUTPUT"
+          else
+            printf 'tops=["%s"]\n' "${INPUT_TIER}" >> "$GITHUB_OUTPUT"
+          fi
+
+  pnr:
+    name: OpenROAD PnR (${{ matrix.top }})
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        top: ${{ fromJson(needs.plan.outputs.tops) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Generate OpenROAD-flow-scripts config and SDC
+        env:
+          PNR_TOP: ${{ matrix.top }}
+          CLK_PERIOD_NS: ${{ inputs.clk_period_ns }}
+          CORE_UTIL: ${{ inputs.core_utilization }}
+        run: |
+          mkdir -p pnr_cfg out
+          cat > pnr_cfg/constraint.sdc << EOF
+          set clk_name core_clock
+          set clk_port [get_ports {clk}]
+          create_clock -name \$clk_name -period ${CLK_PERIOD_NS} \$clk_port
+          set non_clock_inputs [lsearch -inline -all -not -exact [all_inputs] \$clk_port]
+          set_input_delay [expr ${CLK_PERIOD_NS} * 0.2] -clock \$clk_name \$non_clock_inputs
+          set_output_delay [expr ${CLK_PERIOD_NS} * 0.2] -clock \$clk_name [all_outputs]
+          EOF
+
+          cat > pnr_cfg/config.mk << EOF
+          export DESIGN_NAME = ${PNR_TOP}
+          export PLATFORM = nangate45
+          export VERILOG_FILES = /work/rtl/fmx_df_family.v
+          export SDC_FILE = /work/pnr_cfg/constraint.sdc
+          export CORE_UTILIZATION = ${CORE_UTIL}
+          export CORE_ASPECT_RATIO = 1
+          export CORE_MARGIN = 2
+          export PLACE_DENSITY_LB_ADDON = 0.20
+          export SYNTH_HIERARCHICAL = 0
+          export RESULTS_DIR = /work/out/results
+          export LOGS_DIR = /work/out/logs
+          export REPORTS_DIR = /work/out/reports
+          export OBJECTS_DIR = /work/out/objects
+          EOF
+
+          cat pnr_cfg/config.mk
+          cat pnr_cfg/constraint.sdc
+
+      - name: Run full RTL-to-GDSII flow in OpenROAD-flow-scripts (Nangate45)
+        env:
+          PNR_TOP: ${{ matrix.top }}
+        run: |
+          docker pull openroad/orfs:latest
+          docker run --rm \
+            -v "${PWD}:/work" \
+            -e "PNR_TOP=${PNR_TOP}" \
+            openroad/orfs:latest \
+            bash -lc '
+              set -euo pipefail
+              FLOW_DIR="/OpenROAD-flow-scripts/flow"
+              if [ ! -d "$FLOW_DIR" ]; then
+                FLOW_DIR="$(find / -maxdepth 3 -type d -name flow 2>/dev/null | head -n 1)"
+              fi
+              echo "Using ORFS flow dir: $FLOW_DIR"
+              cd "$FLOW_DIR"
+              make DESIGN_CONFIG=/work/pnr_cfg/config.mk -j"$(nproc)" 2>&1 | tee /work/out/orfs_build.log
+              chmod -R a+rX /work/out
+            '
+
+      - name: Parse Post-Route Signoff metrics (Timing, Area, Power, Wirelength, DRC)
+        env:
+          PNR_TOP: ${{ matrix.top }}
+          CLK_PERIOD_NS: ${{ inputs.clk_period_ns }}
+        run: |
+          python3 - "${PNR_TOP}" "${CLK_PERIOD_NS}" << 'EOF' | tee out/signoff_summary.txt
+          import glob
+          import json
+          import os
+          import sys
+
+          top = sys.argv[1]
+          clk_period_ns = float(sys.argv[2])
+
+          metrics = {}
+          for path in sorted(glob.glob("out/logs/**/*.json", recursive=True) + glob.glob("out/logs/*.json")):
+              try:
+                  with open(path, encoding="utf-8") as fh:
+                      data = json.load(fh)
+                  if isinstance(data, dict):
+                      metrics.update(data)
+              except Exception:
+                  pass
+
+          def pick(*keys):
+              for k in keys:
+                  if k in metrics and metrics[k] is not None:
+                      return metrics[k]
+              return None
+
+          wns = pick("finish__timing__setup__ws", "detailedroute__timing__setup__ws", "cts__timing__setup__ws")
+          tns = pick("finish__timing__setup__tns", "detailedroute__timing__setup__tns")
+          hold_wns = pick("finish__timing__hold__ws", "detailedroute__timing__hold__ws")
+          fmax_raw = pick("finish__timing__fmax", "detailedroute__timing__fmax")
+          die_area = pick("finish__design__die__area", "floorplan__design__die__area")
+          core_area = pick("finish__design__core__area", "floorplan__design__core__area")
+          inst_area = pick("finish__design__instance__area", "detailedroute__design__instance__area")
+          inst_cnt = pick("finish__design__instance__count__stdcell", "finish__design__instance__count")
+          util = pick("finish__design__instance__utilization")
+          wirelen = pick("detailedroute__route__wirelength", "finish__route__wirelength")
+          drc = pick("detailedroute__route__drc_errors", "finish__route__drc_errors")
+          pwr_tot = pick("finish__power__total")
+          pwr_int = pick("finish__power__internal__total")
+          pwr_sw = pick("finish__power__switching__total")
+          pwr_leak = pick("finish__power__leakage__total")
+
+          eff_period_ns = None
+          eff_fmax_mhz = None
+          if wns is not None:
+              try:
+                  eff_period_ns = clk_period_ns - float(wns)
+                  if eff_period_ns > 0:
+                      eff_fmax_mhz = 1000.0 / eff_period_ns
+              except Exception:
+                  pass
+
+          print(f"=== OpenROAD Nangate45 Post-Route Signoff: {top} ===")
+          print(f"Target Clock Period : {clk_period_ns:.3f} ns ({1000.0 / clk_period_ns:.1f} MHz)")
+          print(f"Post-Route Setup WNS: {wns} ns")
+          print(f"Post-Route Setup TNS: {tns} ns")
+          print(f"Post-Route Hold WNS : {hold_wns} ns")
+          if eff_period_ns is not None and eff_fmax_mhz is not None:
+              print(f"Effective Min Period: {eff_period_ns:.3f} ns")
+              print(f"Effective Post-Route Fmax (45nm): {eff_fmax_mhz:.1f} MHz")
+          if fmax_raw is not None:
+              print(f"ORFS Reported Fmax  : {fmax_raw}")
+          if die_area is not None:
+              print(f"Die Area            : {float(die_area):.2f} um^2 ({float(die_area)/1e6:.4f} mm^2)")
+          if core_area is not None:
+              print(f"Core Area           : {float(core_area):.2f} um^2 ({float(core_area)/1e6:.4f} mm^2)")
+          if inst_area is not None:
+              print(f"StdCell Area        : {float(inst_area):.2f} um^2 ({float(inst_area)/1e6:.4f} mm^2)")
+          print(f"Instance Count      : {inst_cnt}")
+          print(f"Final Utilization   : {util}")
+          print(f"Routed Wirelength   : {wirelen} um")
+          print(f"DRC Violations      : {drc}")
+          if pwr_tot is not None:
+              print(f"Total Power         : {float(pwr_tot)*1e3:.3f} mW (int={pwr_int}, sw={pwr_sw}, leak={pwr_leak} W)")
+          gds_files = glob.glob("out/results/**/*.gds", recursive=True) + glob.glob("out/results/*.gds")
+          spef_files = glob.glob("out/results/**/*.spef", recursive=True) + glob.glob("out/results/*.spef")
+          print(f"GDSII Artifacts     : {len(gds_files)} ({', '.join(os.path.basename(p) for p in gds_files)})")
+          print(f"SPEF Artifacts      : {len(spef_files)} ({', '.join(os.path.basename(p) for p in spef_files)})")
+          EOF
+
+      - name: Write step summary
+        env:
+          PNR_TOP: ${{ matrix.top }}
+        run: |
+          {
+            echo "### OpenROAD Nangate45 Post-Route Signoff: ${PNR_TOP}"
+            echo '```text'
+            cat out/signoff_summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload PnR signoff artifacts (Reports, SPEF, Netlist, GDSII)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: pnr-nangate45-${{ matrix.top }}
+          path: |
+            out/signoff_summary.txt
+            out/orfs_build.log
+            out/logs/
+            out/reports/
+            out/results/6_final.gds
+            out/results/6_final.spef
+            out/results/6_final.v
+            out/results/6_final.sdc
+          retention-days: 14
