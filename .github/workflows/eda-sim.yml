@@ -1,0 +1,150 @@
+name: FMX-DF Cloud EDA Simulation & Synthesis
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_synth:
+        description: "Run Yosys/ABC CMOS2 + Nangate45 synthesis"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  sim:
+    name: Sim (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: nano-s0
+            tier: 0
+            scen: 0
+          - label: pro-s0
+            tier: 1
+            scen: 0
+          - label: pro-s1-dsp-fp32
+            tier: 1
+            scen: 1
+          - label: pro-s2-div-irq
+            tier: 1
+            scen: 2
+          - label: ultra-s0-dram
+            tier: 2
+            scen: 0
+          - label: ultra-s1-dma
+            tier: 2
+            scen: 1
+          - label: ultra-s2-branch
+            tier: 2
+            scen: 2
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Verilator and Icarus Verilog
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq verilator iverilog
+
+      - name: Run Verilator simulation with FST waveform
+        run: |
+          mkdir -p out
+          verilator --binary --timing --trace-fst \
+            -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNOPTFLAT -Wno-BLKSEQ -Wno-INITIALDLY -Wno-LATCH \
+            -GTIER=${{ matrix.tier }} -GSCEN=${{ matrix.scen }} -GVCD_OUT='"out/${{ matrix.label }}.fst"' \
+            --Mdir build_verilator \
+            rtl/fmx_df_family.v tb/tb_fmx_family.v
+          ./build_verilator/Vtb_fmx_family | tee out/${{ matrix.label }}_verilator.log
+
+      - name: Run Icarus Verilog + exact active-window VCD toggle audit
+        run: |
+          iverilog -g2005 \
+            -Ptb_fmx_family.TIER=${{ matrix.tier }} \
+            -Ptb_fmx_family.SCEN=${{ matrix.scen }} \
+            -Ptb_fmx_family.VCD_OUT='"out/${{ matrix.label }}.vcd"' \
+            -o out/sim.vvp rtl/fmx_df_family.v tb/tb_fmx_family.v
+          vvp out/sim.vvp | tee out/${{ matrix.label }}_iverilog.log
+          python3 scripts/vcd_toggle.py out/${{ matrix.label }}.vcd 200 | tee out/${{ matrix.label }}_toggles.log
+          rm -f out/${{ matrix.label }}.vcd out/sim.vvp
+
+      - name: Write step summary
+        run: |
+          {
+            echo "### ${{ matrix.label }}"
+            echo '```text'
+            cat out/${{ matrix.label }}_verilator.log
+            cat out/${{ matrix.label }}_toggles.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload simulation artifacts (FST waveform + logs)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sim-${{ matrix.label }}
+          path: out/
+          retention-days: 14
+
+  synth:
+    name: Synth (${{ matrix.top }})
+    if: ${{ github.event_name == 'push' || inputs.run_synth }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        top: [fmx_nano, fmx_pro, fmx_ultra]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Yosys and Berkeley ABC
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq yosys berkeley-abc curl
+
+      - name: Run Yosys + ABC CMOS2 baseline synthesis
+        run: |
+          mkdir -p out
+          yosys -p "
+            read_verilog rtl/fmx_df_family.v;
+            synth -top ${{ matrix.top }} -flatten -noabc;
+            abc -fast -g cmos2;
+            stat;
+            ltp -noff
+          " | tee out/${{ matrix.top }}_cmos2.log
+
+      - name: Run Yosys + Nangate45 standard-cell synthesis (real area & timing)
+        run: |
+          LIB_URL="https://raw.githubusercontent.com/The-OpenROAD-Project/OpenROAD-flow-scripts/master/flow/platforms/nangate45/lib/NangateOpenCellLibrary_typical.lib"
+          if curl -fsSL --retry 3 "$LIB_URL" -o /tmp/nangate45.lib; then
+            yosys -p "
+              read_verilog rtl/fmx_df_family.v;
+              synth -top ${{ matrix.top }} -flatten -noabc;
+              dfflibmap -liberty /tmp/nangate45.lib;
+              abc -liberty /tmp/nangate45.lib -D 2000;
+              stat -liberty /tmp/nangate45.lib
+            " | tee out/${{ matrix.top }}_nangate45.log
+          else
+            echo "Nangate45 library download skipped (network unavailable)" | tee out/${{ matrix.top }}_nangate45.log
+          fi
+
+      - name: Write synthesis summary
+        run: |
+          {
+            echo "### Synthesis: ${{ matrix.top }}"
+            echo '```text'
+            grep -E "Number of cells:|Chip area for module|Longest topological path" out/${{ matrix.top }}_cmos2.log out/${{ matrix.top }}_nangate45.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload synthesis reports
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: synth-${{ matrix.top }}
+          path: out/
+          retention-days: 14

@@ -1,0 +1,786 @@
+// Unified Single-ISA FMX-DF Processor Family (28nm Sweet-Spot + Mature-Node 65nm/90nm/130nm Compatible)
+// Tiers (all sharing 100% identical Fermix-DF ISA + Arena/MVS hardware contract):
+//   1. fmx_nano  : 8-slot, 2-wide ALU+ROL, S1 Early AGU + Bounds Check, 4-entry WG, NVIC-lite
+//   2. fmx_pro   : + Balanced 4-cyc MUL/MAC (8x16 partial products), 32-cyc Non-Blocking DIV, Balanced 4-cyc FP32 FPU
+//   3. fmx_ultra : 16-slot + 64B (16-word) Burst L1 + Next-Line Prefetch + Async DMA Ping-Pong + 16-entry 2-bit BHT
+// Synthesizable Verilog-2005 RTL
+
+module fmx_df_family #(
+    parameter WIN_SLOTS       = 8,
+    parameter ENABLE_DSP_FPU  = 0,
+    parameter ENABLE_L1_DMA   = 0
+) (
+    input  wire        clk,
+    input  wire        rst_n,
+    // Dual-issue Fetch Interface
+    input  wire        fetch_valid0,
+    input  wire [31:0] fetch_inst0,
+    input  wire        fetch_pred0,
+    input  wire        fetch_valid1,
+    input  wire [31:0] fetch_inst1,
+    output wire        fetch_ready,
+    output reg         branch_flush,
+    output reg  [31:0] mispred_cnt,
+    // Arena Bounds CSR
+    input  wire [15:0] arena_limit,
+    // 8-Channel NVIC-lite
+    input  wire [7:0]  irq_lines,
+    input  wire [7:0]  irq_mask,
+    output reg         irq_ack,
+    output reg  [31:0] irq_serviced_cnt,
+    // Async DMA Control (used when ENABLE_L1_DMA=1)
+    input  wire        dma_start,
+    input  wire [15:0] dma_src_base,
+    input  wire [5:0]  dma_words,
+    output reg         dma_busy,
+    output reg         dma_done,
+    // Unified Load/Burst Bus Interface
+    output reg         bus_req_valid,
+    input  wire        bus_req_ready,
+    output reg  [15:0] bus_req_addr,     // Word addr (Nano/Pro) or 16-word aligned base (Ultra)
+    output reg         bus_req_is_dma,
+    output reg  [4:0]  bus_req_rd,
+    output reg  [3:0]  bus_req_woff,
+    input  wire        bus_resp_valid,
+    input  wire        bus_resp_is_dma,
+    input  wire [15:0] bus_resp_base,
+    input  wire [3:0]  bus_resp_woff,
+    input  wire [4:0]  bus_resp_rd,
+    input  wire [31:0] bus_resp_w0,  input wire [31:0] bus_resp_w1,
+    input  wire [31:0] bus_resp_w2,  input wire [31:0] bus_resp_w3,
+    input  wire [31:0] bus_resp_w4,  input wire [31:0] bus_resp_w5,
+    input  wire [31:0] bus_resp_w6,  input wire [31:0] bus_resp_w7,
+    input  wire [31:0] bus_resp_w8,  input wire [31:0] bus_resp_w9,
+    input  wire [31:0] bus_resp_w10, input wire [31:0] bus_resp_w11,
+    input  wire [31:0] bus_resp_w12, input wire [31:0] bus_resp_w13,
+    input  wire [31:0] bus_resp_w14, input wire [31:0] bus_resp_w15,
+    // Store Port
+    output reg         bus_st_valid,
+    input  wire        bus_st_ready,
+    output reg  [15:0] bus_st_addr,
+    output reg  [31:0] bus_st_wdata,
+    // Status & Counters
+    output reg         trap_oob,
+    output reg  [31:0] retired_cnt,
+    output reg  [31:0] cycle_cnt
+);
+    localparam OP_NOP   = 4'd0;
+    localparam OP_ADD   = 4'd1;
+    localparam OP_XOR   = 4'd2;
+    localparam OP_ROL   = 4'd3;
+    localparam OP_LOAD  = 4'd4;
+    localparam OP_STORE = 4'd5;
+    localparam OP_ADDI  = 4'd6;
+    localparam OP_MUL   = 4'd7;
+    localparam OP_MAC   = 4'd8;
+    localparam OP_DIV   = 4'd9;
+    localparam OP_FADD  = 4'd10;
+    localparam OP_FMUL  = 4'd11;
+    localparam OP_BNE   = 4'd12;
+
+    // Architectural State
+    reg [31:0] rf [0:31];
+    reg [31:0] reg_ready;
+
+    reg        slot_valid [0:WIN_SLOTS-1];
+    reg [31:0] slot_inst  [0:WIN_SLOTS-1];
+    reg        slot_pred  [0:WIN_SLOTS-1];
+
+    reg        wg_valid [0:3];
+    reg [15:0] wg_addr  [0:3];
+    reg [31:0] wg_data  [0:3];
+
+    // NVIC-lite
+    reg [7:0]  irq_pending;
+    reg [2:0]  irq_service_rem;
+    wire [7:0] irq_masked = (irq_pending | irq_lines) & irq_mask;
+    wire       irq_any    = |irq_masked;
+    wire       irq_stall  = (irq_service_rem != 3'd0);
+
+    // Optional Ultra: 16-entry 2-bit BHT + 64B Burst L1 (4 lines x 16 words) + Async DMA
+    reg [1:0]  bht [0:15];
+    reg [3:0]  br_idx_cnt;
+    reg        l1_valid [0:3];
+    reg [11:0] l1_tag   [0:3];
+    reg [31:0] l1_data  [0:63];
+    reg [1:0]  l1_repl_ptr;
+    reg [11:0] pf_last_line;
+    reg        pf_pending;
+    reg [11:0] pf_target_line;
+    reg [15:0] dma_cur_base;
+    reg [5:0]  dma_rem_words;
+
+    // Main 4-Stage Pipeline Registers
+    reg        s2_v0, s2_v1, s2_pred0;
+    reg [3:0]  s2_op0, s2_op1;
+    reg [4:0]  s2_rd0, s2_rd1, s2_rs1_0, s2_rs2_0, s2_rs1_1, s2_rs2_1;
+    reg [12:0] s2_imm0, s2_imm1;
+
+    reg        s3_v0, s3_v1, s3_pred0;
+    reg [3:0]  s3_op0, s3_op1;
+    reg [4:0]  s3_rd0, s3_rd1;
+    reg [31:0] s3_a0, s3_b0, s3_a1, s3_b1, s3_acc0;
+    reg [12:0] s3_imm0, s3_imm1;
+
+    reg        s4_v0, s4_v1;
+    reg [3:0]  s4_op0, s4_op1;
+    reg [4:0]  s4_rd0, s4_rd1;
+    reg [31:0] s4_res0, s4_res1, s4_wdata0;
+    reg [15:0] s4_addr0;
+    reg        s4_oob0;
+
+    // =========================================================================
+    // Mature-Node-Friendly Balanced 4-Cycle MUL/MAC (Split 8-bit Partial Products!)
+    // Keeps combinational cone super shallow for 28nm GHz AND 90nm/130nm compatibility!
+    // =========================================================================
+    reg        mul_s1_v, mul_s2_v, mul_s3_v;
+    reg        mul_s1_mac, mul_s2_mac;
+    reg [4:0]  mul_s1_rd, mul_s2_rd, mul_s3_rd;
+    reg [31:0] mul_p0, mul_p1, mul_p2, mul_p3, mul_s1_acc;
+    reg [31:0] mul_sum_lo, mul_sum_hi, mul_s2_acc;
+    reg [31:0] mul_s3_res;
+
+    // 32-Cycle Non-Blocking Radix-2 DIV
+    reg        div_busy, div_done_v;
+    reg [4:0]  div_rd, div_done_rd;
+    reg [5:0]  div_cnt;
+    reg [31:0] div_quot, div_rem, div_divisor, div_dividend, div_done_res;
+
+    // =========================================================================
+    // Mature-Node-Friendly Balanced 4-Cycle FP32 FPU (8x24 Partial Products!)
+    // =========================================================================
+    reg        fpu_s1_v, fpu_s2_v, fpu_s3_v;
+    reg        fpu_s1_ismul, fpu_s2_ismul;
+    reg        fpu_s1_sign,  fpu_s2_sign;
+    reg [4:0]  fpu_s1_rd, fpu_s2_rd, fpu_s3_rd;
+    reg [8:0]  fpu_s1_exp, fpu_s2_exp;
+    reg [24:0] fpu_s1_mant_sum, fpu_s2_mant_sum;
+    reg [31:0] fpu_s1_p0, fpu_s1_p1, fpu_s1_p2; // 24x8 partial products (tiny comb depth!)
+    reg [47:0] fpu_s2_prod;
+    reg [31:0] fpu_s3_res;
+
+    wire        fa_sa = s3_a0[31];
+    wire [7:0]  fa_ea = s3_a0[30:23];
+    wire [23:0] fa_ma = (fa_ea == 8'd0) ? {1'b0, s3_a0[22:0]} : {1'b1, s3_a0[22:0]};
+    wire        fa_sb = s3_b0[31];
+    wire [7:0]  fa_eb = s3_b0[30:23];
+    wire [23:0] fa_mb = (fa_eb == 8'd0) ? {1'b0, s3_b0[22:0]} : {1'b1, s3_b0[22:0]};
+    wire        fa_agtb = (fa_ea > fa_eb) || ((fa_ea == fa_eb) && (fa_ma >= fa_mb));
+    wire [7:0]  fa_emax = fa_agtb ? fa_ea : fa_eb;
+    wire [7:0]  fa_ediff = fa_agtb ? (fa_ea - fa_eb) : (fa_eb - fa_ea);
+    wire [23:0] fa_mbig = fa_agtb ? fa_ma : fa_mb;
+    wire [23:0] fa_msml = fa_agtb ? fa_mb : fa_ma;
+    wire [23:0] fa_maln = (fa_ediff >= 8'd24) ? 24'd0 : (fa_msml >> fa_ediff[4:0]);
+    wire        fa_res_sign = fa_agtb ? fa_sa : fa_sb;
+    wire [24:0] fa_res_mant = (fa_sa == fa_sb) ? ({1'b0, fa_mbig} + {1'b0, fa_maln})
+                                               : ({1'b0, fa_mbig} - {1'b0, fa_maln});
+
+    reg [31:0] fpu_norm_out;
+    always @(*) begin
+        if (fpu_s2_ismul) begin
+            if (fpu_s2_prod == 48'd0) fpu_norm_out = 32'd0;
+            else if (fpu_s2_prod[47]) fpu_norm_out = {fpu_s2_sign, fpu_s2_exp[7:0] + 8'd1, fpu_s2_prod[46:24]};
+            else                      fpu_norm_out = {fpu_s2_sign, fpu_s2_exp[7:0],        fpu_s2_prod[45:23]};
+        end else begin
+            if (fpu_s2_mant_sum == 25'd0) fpu_norm_out = 32'd0;
+            else if (fpu_s2_mant_sum[24]) fpu_norm_out = {fpu_s2_sign, fpu_s2_exp[7:0] + 8'd1, fpu_s2_mant_sum[23:1]};
+            else if (fpu_s2_mant_sum[23]) fpu_norm_out = {fpu_s2_sign, fpu_s2_exp[7:0],        fpu_s2_mant_sum[22:0]};
+            else                          fpu_norm_out = {fpu_s2_sign, fpu_s2_exp[7:0] - 8'd1, fpu_s2_mant_sum[21:0], 1'b0};
+        end
+    end
+
+    // In-flight ALU register mask (for Early AGU base-reg hazard)
+    wire [31:0] alu_inflight;
+    genvar r;
+    generate
+        for (r = 0; r < 32; r = r + 1) begin : gen_inf
+            wire w_s2 = (s2_v0 && s2_op0 != OP_STORE && s2_op0 != OP_BNE && s2_rd0 == r[4:0]) || (s2_v1 && s2_rd1 == r[4:0]);
+            wire w_s3 = (s3_v0 && s3_op0 != OP_STORE && s3_op0 != OP_BNE && s3_rd0 == r[4:0]) || (s3_v1 && s3_rd1 == r[4:0]);
+            wire w_s4 = (s4_v0 && s4_op0 != OP_STORE && s4_op0 != OP_BNE && s4_rd0 == r[4:0]) || (s4_v1 && s4_rd1 == r[4:0]);
+            assign alu_inflight[r] = w_s2 || w_s3 || w_s4;
+        end
+    endgenerate
+
+    // =========================================================================
+    // STAGE 1: Ready/Stall-Bit Arbitration + Early AGU
+    // =========================================================================
+    wire div_inflight = (ENABLE_DSP_FPU != 0) && (div_busy || (s2_v0 && s2_op0 == OP_DIV) || (s3_v0 && s3_op0 == OP_DIV));
+    wire br_is_s3        = (ENABLE_L1_DMA != 0) && s3_v0 && (s3_op0 == OP_BNE);
+    wire br_actual_taken = (s3_a0 != s3_b0);
+    wire br_mispred      = br_is_s3 && (br_actual_taken != s3_pred0);
+
+    wire [WIN_SLOTS-1:0] slot_ready;
+    genvar g;
+    generate
+        for (g = 0; g < WIN_SLOTS; g = g + 1) begin : gen_rdy
+            wire [3:0] op_g  = slot_inst[g][31:28];
+            wire [4:0] rd_g  = slot_inst[g][27:23];
+            wire [4:0] rs1_g = slot_inst[g][22:18];
+            wire [4:0] rs2_g = slot_inst[g][17:13];
+            wire need_rs1  = (op_g != OP_NOP);
+            wire need_rs2  = (op_g == OP_ADD) || (op_g == OP_XOR) || (op_g == OP_STORE) ||
+                             (op_g == OP_MUL) || (op_g == OP_MAC) || (op_g == OP_DIV) ||
+                             (op_g == OP_FADD) || (op_g == OP_FMUL) || (op_g == OP_BNE);
+            wire writes_rd = (op_g != OP_NOP) && (op_g != OP_STORE) && (op_g != OP_BNE);
+            wire base_ok   = (op_g != OP_LOAD) || !alu_inflight[rs1_g];
+            wire unit_ok   = (op_g != OP_DIV)  || !div_inflight;
+            wire bus_ok    = (op_g != OP_LOAD) || bus_req_ready;
+            assign slot_ready[g] = slot_valid[g] && !irq_stall && !branch_flush
+                && (!need_rs1 || reg_ready[rs1_g])
+                && (!need_rs2 || reg_ready[rs2_g])
+                && (!writes_rd || reg_ready[rd_g])
+                && base_ok && unit_ok && bus_ok;
+        end
+    endgenerate
+
+    reg [4:0] free_cnt;
+    integer s;
+    always @(*) begin
+        free_cnt = 5'd0;
+        for (s = 0; s < WIN_SLOTS; s = s + 1) if (!slot_valid[s]) free_cnt = free_cnt + 5'd1;
+    end
+    assign fetch_ready = (free_cnt >= 5'd2) && !trap_oob && !irq_stall && !branch_flush && !br_mispred;
+
+    function can_pair;
+        input [31:0] inst0;
+        input [31:0] inst1;
+        reg [3:0] op0, op1;
+        reg [4:0] rd0, rd1, rs1_1, rs2_1;
+        reg w0, need2_1, is_alu1;
+        begin
+            op0   = inst0[31:28]; rd0 = inst0[27:23];
+            op1   = inst1[31:28]; rd1 = inst1[27:23];
+            rs1_1 = inst1[22:18]; rs2_1 = inst1[17:13];
+            w0      = (op0 != OP_NOP) && (op0 != OP_STORE) && (op0 != OP_BNE);
+            need2_1 = (op1 == OP_ADD) || (op1 == OP_XOR);
+            is_alu1 = (op1 == OP_ADD) || (op1 == OP_XOR) || (op1 == OP_ROL) || (op1 == OP_ADDI) || (op1 == OP_NOP);
+            can_pair = is_alu1 && (!w0 || (rd1 != rd0 && rs1_1 != rd0 && (!need2_1 || rs2_1 != rd0)));
+        end
+    endfunction
+
+    reg       iss0_en, iss1_en;
+    reg [3:0] iss0_idx, iss1_idx;
+    always @(*) begin
+        iss0_en = 1'b0; iss0_idx = 4'd0;
+        iss1_en = 1'b0; iss1_idx = 4'd0;
+        for (s = 0; s < WIN_SLOTS; s = s + 1) begin
+            if (!iss0_en && slot_ready[s]) begin
+                iss0_en  = 1'b1;
+                iss0_idx = s[3:0];
+            end
+        end
+        if (iss0_en) begin
+            for (s = 0; s < WIN_SLOTS; s = s + 1) begin
+                if (!iss1_en && slot_ready[s] && (s[3:0] != iss0_idx) &&
+                    can_pair(slot_inst[iss0_idx], slot_inst[s])) begin
+                    iss1_en  = 1'b1;
+                    iss1_idx = s[3:0];
+                end
+            end
+        end
+    end
+
+    wire [31:0] iss0_inst  = slot_inst[iss0_idx];
+    wire [3:0]  iss0_op    = iss0_inst[31:28];
+    wire        iss0_is_ld = iss0_en && (iss0_op == OP_LOAD);
+    wire        iss0_is_long = (ENABLE_DSP_FPU != 0) && iss0_en &&
+                               (iss0_op == OP_MUL || iss0_op == OP_MAC ||
+                                iss0_op == OP_DIV || iss0_op == OP_FADD || iss0_op == OP_FMUL);
+    wire [15:0] early_addr = rf[iss0_inst[22:18]][15:0] + {3'd0, iss0_inst[12:0]};
+    wire        early_oob  = iss0_is_ld && (early_addr >= arena_limit);
+
+    // Optional Ultra 4-Line 64B Burst L1 Hit Check
+    reg        l1_hit;
+    reg [1:0]  l1_hit_way;
+    integer w;
+    always @(*) begin
+        l1_hit = 1'b0; l1_hit_way = 2'd0;
+        if (ENABLE_L1_DMA != 0) begin
+            for (w = 0; w < 4; w = w + 1) begin
+                if (l1_valid[w] && l1_tag[w] == early_addr[15:4]) begin
+                    l1_hit = 1'b1;
+                    l1_hit_way = w[1:0];
+                end
+            end
+        end
+    end
+    wire [31:0] l1_hit_data = (ENABLE_L1_DMA != 0) ? l1_data[{l1_hit_way, early_addr[3:0]}] : 32'd0;
+
+    reg [3:0] f0_idx, f1_idx;
+    reg       f0_ok, f1_ok;
+    always @(*) begin
+        f0_ok = 1'b0; f0_idx = 4'd0;
+        f1_ok = 1'b0; f1_idx = 4'd0;
+        for (s = 0; s < WIN_SLOTS; s = s + 1) begin
+            if (!slot_valid[s]) begin
+                if (!f0_ok) begin f0_ok = 1'b1; f0_idx = s[3:0]; end
+                else if (!f1_ok) begin f1_ok = 1'b1; f1_idx = s[3:0]; end
+            end
+        end
+    end
+
+    // =========================================================================
+    // STAGE 3: Dual ALU + 1-Cycle ROL + Store Bounds Check
+    // =========================================================================
+    function [31:0] alu32;
+        input [3:0]  op;
+        input [31:0] a;
+        input [31:0] b;
+        input [12:0] imm;
+        reg [4:0] sh;
+        begin
+            sh = imm[4:0];
+            case (op)
+                OP_ADD:  alu32 = a + b;
+                OP_XOR:  alu32 = a ^ b;
+                OP_ROL:  alu32 = (a << sh) | (a >> (6'd32 - {1'b0, sh}));
+                OP_ADDI: alu32 = a + {{19{imm[12]}}, imm};
+                default: alu32 = a;
+            endcase
+        end
+    endfunction
+
+    wire [31:0] ex_res0  = alu32(s3_op0, s3_a0, s3_b0, s3_imm0);
+    wire [31:0] ex_res1  = alu32(s3_op1, s3_a1, s3_b1, s3_imm1);
+    wire [15:0] ex_addr0 = s3_a0[15:0] + {3'd0, s3_imm0};
+    wire        ex_oob0  = (s3_op0 == OP_STORE) && (ex_addr0 >= arena_limit);
+
+    // =========================================================================
+    // STAGE 2: Full Bypass Network
+    // =========================================================================
+    wire s3_w0 = s3_v0 && (s3_op0 == OP_ADD || s3_op0 == OP_XOR || s3_op0 == OP_ROL || s3_op0 == OP_ADDI);
+    wire s3_w1 = s3_v1 && (s3_op1 == OP_ADD || s3_op1 == OP_XOR || s3_op1 == OP_ROL || s3_op1 == OP_ADDI);
+    wire s4_w0 = s4_v0 && (s4_op0 == OP_ADD || s4_op0 == OP_XOR || s4_op0 == OP_ROL || s4_op0 == OP_ADDI);
+    wire s4_w1 = s4_v1 && (s4_op1 == OP_ADD || s4_op1 == OP_XOR || s4_op1 == OP_ROL || s4_op1 == OP_ADDI);
+    wire ld_core_resp = bus_resp_valid && !bus_resp_is_dma;
+
+    reg [31:0] burst_sel_word;
+    always @(*) begin
+        if (ENABLE_L1_DMA == 0) burst_sel_word = bus_resp_w0;
+        else case (bus_resp_woff)
+            4'd0:  burst_sel_word = bus_resp_w0;  4'd1:  burst_sel_word = bus_resp_w1;
+            4'd2:  burst_sel_word = bus_resp_w2;  4'd3:  burst_sel_word = bus_resp_w3;
+            4'd4:  burst_sel_word = bus_resp_w4;  4'd5:  burst_sel_word = bus_resp_w5;
+            4'd6:  burst_sel_word = bus_resp_w6;  4'd7:  burst_sel_word = bus_resp_w7;
+            4'd8:  burst_sel_word = bus_resp_w8;  4'd9:  burst_sel_word = bus_resp_w9;
+            4'd10: burst_sel_word = bus_resp_w10; 4'd11: burst_sel_word = bus_resp_w11;
+            4'd12: burst_sel_word = bus_resp_w12; 4'd13: burst_sel_word = bus_resp_w13;
+            4'd14: burst_sel_word = bus_resp_w14; default: burst_sel_word = bus_resp_w15;
+        endcase
+    end
+
+    function [31:0] fwd_val;
+        input [4:0]  r;
+        input [31:0] rf_v;
+        begin
+            if      (s3_w1 && s3_rd1 == r)                                    fwd_val = ex_res1;
+            else if (s3_w0 && s3_rd0 == r)                                    fwd_val = ex_res0;
+            else if (s4_w1 && s4_rd1 == r)                                    fwd_val = s4_res1;
+            else if (s4_w0 && s4_rd0 == r)                                    fwd_val = s4_res0;
+            else if ((ENABLE_DSP_FPU != 0) && mul_s3_v && mul_s3_rd == r)     fwd_val = mul_s3_res;
+            else if ((ENABLE_DSP_FPU != 0) && fpu_s3_v && fpu_s3_rd == r)     fwd_val = fpu_s3_res;
+            else if ((ENABLE_DSP_FPU != 0) && div_done_v && div_done_rd == r) fwd_val = div_done_res;
+            else if (ld_core_resp && bus_resp_rd == r)                        fwd_val = burst_sel_word;
+            else                                                              fwd_val = rf_v;
+        end
+    endfunction
+
+    integer k;
+    reg [2:0]  ret_inc;
+    reg [31:0] next_rem_shift;
+    reg [1:0]  fill_way;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            for (k = 0; k < 32; k = k + 1) rf[k] <= 32'd0;
+            reg_ready <= 32'hFFFF_FFFF;
+            for (k = 0; k < WIN_SLOTS; k = k + 1) begin
+                slot_valid[k] <= 1'b0; slot_inst[k] <= 32'd0; slot_pred[k] <= 1'b0;
+            end
+            for (k = 0; k < 4; k = k + 1) begin
+                wg_valid[k] <= 1'b0; wg_addr[k] <= 16'd0; wg_data[k] <= 32'd0;
+                l1_valid[k] <= 1'b0; l1_tag[k]  <= 12'd0;
+            end
+            for (k = 0; k < 16; k = k + 1) bht[k] <= 2'b10;
+            for (k = 0; k < 64; k = k + 1) l1_data[k] <= 32'd0;
+            l1_repl_ptr <= 2'd0; pf_last_line <= 12'hFFF; pf_pending <= 1'b0; pf_target_line <= 12'd0;
+            dma_busy <= 1'b0; dma_done <= 1'b0; dma_cur_base <= 16'd0; dma_rem_words <= 6'd0;
+            irq_pending <= 8'd0; irq_service_rem <= 3'd0; irq_ack <= 1'b0; irq_serviced_cnt <= 32'd0;
+            branch_flush <= 1'b0; mispred_cnt <= 32'd0; br_idx_cnt <= 4'd0;
+            s2_v0 <= 0; s2_v1 <= 0; s2_pred0 <= 0; s3_v0 <= 0; s3_v1 <= 0; s3_pred0 <= 0;
+            s4_v0 <= 0; s4_v1 <= 0;
+            mul_s1_v <= 0; mul_s2_v <= 0; mul_s3_v <= 0;
+            div_busy <= 0; div_done_v <= 0; div_cnt <= 0;
+            fpu_s1_v <= 0; fpu_s2_v <= 0; fpu_s3_v <= 0;
+            bus_req_valid <= 0; bus_req_addr <= 0; bus_req_is_dma <= 0; bus_req_rd <= 0; bus_req_woff <= 0;
+            bus_st_valid <= 0; bus_st_addr <= 0; bus_st_wdata <= 0;
+            trap_oob <= 0; retired_cnt <= 0; cycle_cnt <= 0;
+        end else if (!trap_oob) begin
+            cycle_cnt      <= cycle_cnt + 32'd1;
+            bus_req_valid  <= 1'b0;
+            bus_req_is_dma <= 1'b0;
+            bus_st_valid   <= 1'b0;
+            irq_ack        <= 1'b0;
+            div_done_v     <= 1'b0;
+            branch_flush   <= 1'b0;
+            dma_done       <= 1'b0;
+            ret_inc         = 3'd0;
+
+            // NVIC-lite
+            irq_pending <= irq_pending | irq_lines;
+            if (irq_service_rem != 3'd0) irq_service_rem <= irq_service_rem - 3'd1;
+            else if (irq_any) begin
+                irq_service_rem  <= 3'd4;
+                irq_ack          <= 1'b1;
+                irq_pending      <= 8'd0;
+                irq_serviced_cnt <= irq_serviced_cnt + 32'd1;
+            end
+
+            // Async DMA Trigger (Ultra)
+            if ((ENABLE_L1_DMA != 0) && dma_start && !dma_busy) begin
+                dma_busy      <= 1'b1;
+                dma_cur_base  <= dma_src_base;
+                dma_rem_words <= dma_words;
+            end
+
+            // Branch Resolution (Ultra)
+            if (br_is_s3) begin
+                ret_inc = ret_inc + 3'd1;
+                br_idx_cnt <= br_idx_cnt + 4'd1;
+                if (br_actual_taken && bht[br_idx_cnt] != 2'b11)       bht[br_idx_cnt] <= bht[br_idx_cnt] + 2'd1;
+                else if (!br_actual_taken && bht[br_idx_cnt] != 2'b00) bht[br_idx_cnt] <= bht[br_idx_cnt] - 2'd1;
+                if (br_mispred) begin
+                    branch_flush <= 1'b1;
+                    mispred_cnt  <= mispred_cnt + 32'd1;
+                end
+            end
+
+            // STAGE 1: Early AGU + Optional 64B Burst L1 / DMA / Prefetch
+            if (!br_mispred) begin
+                if (iss0_is_ld) begin
+                    slot_valid[iss0_idx] <= 1'b0;
+                    s2_v0 <= 1'b0;
+                    if (early_oob) begin
+                        trap_oob <= 1'b1;
+                    end else if ((ENABLE_L1_DMA != 0) && l1_hit) begin
+                        rf[iss0_inst[27:23]] <= l1_hit_data;
+                        ret_inc = ret_inc + 3'd1;
+                        if (early_addr[3:0] >= 4'd8 && early_addr[15:4] != pf_last_line) begin
+                            pf_last_line   <= early_addr[15:4];
+                            pf_pending     <= 1'b1;
+                            pf_target_line <= early_addr[15:4] + 12'd1;
+                        end
+                    end else begin
+                        bus_req_valid  <= 1'b1;
+                        bus_req_addr   <= (ENABLE_L1_DMA != 0) ? {early_addr[15:4], 4'd0} : early_addr;
+                        bus_req_is_dma <= 1'b0;
+                        bus_req_rd     <= iss0_inst[27:23];
+                        bus_req_woff   <= early_addr[3:0];
+                        reg_ready[iss0_inst[27:23]] <= 1'b0;
+                        if (ENABLE_L1_DMA != 0) begin
+                            pf_last_line   <= early_addr[15:4];
+                            pf_pending     <= 1'b1;
+                            pf_target_line <= early_addr[15:4] + 12'd1;
+                        end
+                    end
+                end else begin
+                    if (ENABLE_L1_DMA != 0) begin
+                        if (dma_busy && bus_req_ready) begin
+                            bus_req_valid  <= 1'b1;
+                            bus_req_addr   <= {dma_cur_base[15:4], 4'd0};
+                            bus_req_is_dma <= 1'b1;
+                            if (dma_rem_words <= 6'd16) begin
+                                dma_busy <= 1'b0; dma_done <= 1'b1; dma_rem_words <= 6'd0;
+                            end else begin
+                                dma_cur_base <= dma_cur_base + 16'd16; dma_rem_words <= dma_rem_words - 6'd16;
+                            end
+                        end else if (pf_pending && bus_req_ready && ({pf_target_line, 4'd0} < arena_limit)) begin
+                            bus_req_valid  <= 1'b1;
+                            bus_req_addr   <= {pf_target_line, 4'd0};
+                            bus_req_is_dma <= 1'b1;
+                            pf_pending     <= 1'b0;
+                        end
+                    end
+
+                    s2_v0 <= iss0_en;
+                    if (iss0_en) begin
+                        slot_valid[iss0_idx] <= 1'b0;
+                        s2_op0   <= iss0_op;
+                        s2_rd0   <= iss0_inst[27:23];
+                        s2_rs1_0 <= iss0_inst[22:18];
+                        s2_rs2_0 <= iss0_inst[17:13];
+                        s2_imm0  <= iss0_inst[12:0];
+                        s2_pred0 <= slot_pred[iss0_idx];
+                        if (iss0_is_long) reg_ready[iss0_inst[27:23]] <= 1'b0;
+                    end
+                end
+
+                s2_v1 <= iss1_en;
+                if (iss1_en) begin
+                    slot_valid[iss1_idx] <= 1'b0;
+                    s2_op1   <= slot_inst[iss1_idx][31:28];
+                    s2_rd1   <= slot_inst[iss1_idx][27:23];
+                    s2_rs1_1 <= slot_inst[iss1_idx][22:18];
+                    s2_rs2_1 <= slot_inst[iss1_idx][17:13];
+                    s2_imm1  <= slot_inst[iss1_idx][12:0];
+                end
+
+                if (fetch_ready) begin
+                    if (fetch_valid0 && f0_ok) begin
+                        slot_valid[f0_idx] <= 1'b1; slot_inst[f0_idx] <= fetch_inst0; slot_pred[f0_idx] <= fetch_pred0;
+                    end
+                    if (fetch_valid1 && f1_ok) begin
+                        slot_valid[f1_idx] <= 1'b1; slot_inst[f1_idx] <= fetch_inst1; slot_pred[f1_idx] <= 1'b0;
+                    end
+                end
+            end
+
+            // STAGE 2 -> STAGE 3
+            s3_v0 <= s2_v0; s3_op0 <= s2_op0; s3_rd0 <= s2_rd0; s3_imm0 <= s2_imm0; s3_pred0 <= s2_pred0;
+            s3_a0 <= fwd_val(s2_rs1_0, rf[s2_rs1_0]);
+            s3_b0 <= fwd_val(s2_rs2_0, rf[s2_rs2_0]);
+            s3_acc0 <= fwd_val(s2_rd0, rf[s2_rd0]);
+
+            s3_v1 <= s2_v1; s3_op1 <= s2_op1; s3_rd1 <= s2_rd1; s3_imm1 <= s2_imm1;
+            s3_a1 <= fwd_val(s2_rs1_1, rf[s2_rs1_1]);
+            s3_b1 <= fwd_val(s2_rs2_1, rf[s2_rs2_1]);
+
+            // STAGE 3 -> STAGE 4 (ALU/Store)
+            if (s3_v0 && (s3_op0 <= OP_ADDI)) begin
+                s4_v0 <= 1'b1; s4_op0 <= s3_op0; s4_rd0 <= s3_rd0;
+                s4_res0 <= ex_res0; s4_addr0 <= ex_addr0; s4_wdata0 <= s3_b0; s4_oob0 <= ex_oob0;
+            end else s4_v0 <= 1'b0;
+
+            s4_v1 <= s3_v1; s4_op1 <= s3_op1; s4_rd1 <= s3_rd1; s4_res1 <= ex_res1;
+
+            // Optional Pro/Ultra: Balanced 4-Cyc MUL/MAC + 4-Cyc FP32 FPU + 32-Cyc DIV
+            if (ENABLE_DSP_FPU != 0) begin
+                // MUL/MAC Stage 1: 8-bit x 32-bit tiny partial products
+                mul_s1_v <= s3_v0 && (s3_op0 == OP_MUL || s3_op0 == OP_MAC);
+                if (s3_v0 && (s3_op0 == OP_MUL || s3_op0 == OP_MAC)) begin
+                    mul_s1_mac <= (s3_op0 == OP_MAC); mul_s1_rd <= s3_rd0; mul_s1_acc <= s3_acc0;
+                    mul_p0 <= s3_a0 * s3_b0[7:0];
+                    mul_p1 <= (s3_a0[23:0] * s3_b0[15:8])  << 8;
+                    mul_p2 <= (s3_a0[15:0] * s3_b0[23:16]) << 16;
+                    mul_p3 <= (s3_a0[7:0]  * s3_b0[31:24]) << 24;
+                end
+                // MUL/MAC Stage 2: pairwise sum
+                mul_s2_v <= mul_s1_v;
+                if (mul_s1_v) begin
+                    mul_s2_mac <= mul_s1_mac; mul_s2_rd <= mul_s1_rd; mul_s2_acc <= mul_s1_acc;
+                    mul_sum_lo <= mul_p0 + mul_p1;
+                    mul_sum_hi <= mul_p2 + mul_p3;
+                end
+                // MUL/MAC Stage 3: final sum + MAC
+                mul_s3_v <= mul_s2_v;
+                if (mul_s2_v) begin
+                    mul_s3_rd  <= mul_s2_rd;
+                    mul_s3_res <= (mul_sum_lo + mul_sum_hi) + (mul_s2_mac ? mul_s2_acc : 32'd0);
+                end
+
+                // FP32 FPU Stage 1: 24x8 tiny partial products OR align+add
+                fpu_s1_v <= s3_v0 && (s3_op0 == OP_FADD || s3_op0 == OP_FMUL);
+                if (s3_v0 && (s3_op0 == OP_FADD || s3_op0 == OP_FMUL)) begin
+                    fpu_s1_rd <= s3_rd0; fpu_s1_ismul <= (s3_op0 == OP_FMUL);
+                    if (s3_op0 == OP_FMUL) begin
+                        fpu_s1_sign <= fa_sa ^ fa_sb;
+                        fpu_s1_exp  <= {1'b0, fa_ea} + {1'b0, fa_eb} - 9'd127;
+                        fpu_s1_p0   <= fa_ma * fa_mb[7:0];
+                        fpu_s1_p1   <= fa_ma * fa_mb[15:8];
+                        fpu_s1_p2   <= fa_ma * fa_mb[23:16];
+                    end else begin
+                        fpu_s1_sign <= fa_res_sign; fpu_s1_exp <= {1'b0, fa_emax}; fpu_s1_mant_sum <= fa_res_mant;
+                    end
+                end
+                // FP32 Stage 2: sum partial products
+                fpu_s2_v <= fpu_s1_v;
+                if (fpu_s1_v) begin
+                    fpu_s2_rd <= fpu_s1_rd; fpu_s2_ismul <= fpu_s1_ismul;
+                    fpu_s2_sign <= fpu_s1_sign; fpu_s2_exp <= fpu_s1_exp;
+                    fpu_s2_mant_sum <= fpu_s1_mant_sum;
+                    fpu_s2_prod <= {16'd0, fpu_s1_p0} + {8'd0, fpu_s1_p1, 8'd0} + {fpu_s1_p2, 16'd0};
+                end
+                // FP32 Stage 3: normalize
+                fpu_s3_v <= fpu_s2_v;
+                if (fpu_s2_v) begin fpu_s3_rd <= fpu_s2_rd; fpu_s3_res <= fpu_norm_out; end
+
+                // 32-Cyc Non-Blocking DIV
+                if (s3_v0 && s3_op0 == OP_DIV && !div_busy) begin
+                    div_busy <= 1'b1; div_rd <= s3_rd0; div_cnt <= 6'd32;
+                    div_dividend <= s3_a0; div_divisor <= (s3_b0 == 32'd0) ? 32'd1 : s3_b0;
+                    div_rem <= 32'd0; div_quot <= 32'd0;
+                end else if (div_busy) begin
+                    next_rem_shift = {div_rem[30:0], div_dividend[31]};
+                    div_dividend   <= {div_dividend[30:0], 1'b0};
+                    if (next_rem_shift >= div_divisor) begin
+                        div_rem <= next_rem_shift - div_divisor; div_quot <= {div_quot[30:0], 1'b1};
+                    end else begin
+                        div_rem <= next_rem_shift; div_quot <= {div_quot[30:0], 1'b0};
+                    end
+                    if (div_cnt == 6'd1) begin
+                        div_busy <= 1'b0; div_done_v <= 1'b1; div_done_rd <= div_rd;
+                        div_done_res <= (next_rem_shift >= div_divisor) ? {div_quot[30:0], 1'b1} : {div_quot[30:0], 1'b0};
+                    end else div_cnt <= div_cnt - 6'd1;
+                end
+            end
+
+            // STAGE 4: Writeback & Store Write-Commit Gate
+            if (wg_valid[0] && bus_st_ready) begin
+                bus_st_valid <= 1'b1; bus_st_addr <= wg_addr[0]; bus_st_wdata <= wg_data[0];
+                wg_valid[0] <= wg_valid[1]; wg_addr[0] <= wg_addr[1]; wg_data[0] <= wg_data[1];
+                wg_valid[1] <= wg_valid[2]; wg_addr[1] <= wg_addr[2]; wg_data[1] <= wg_data[2];
+                wg_valid[2] <= wg_valid[3]; wg_addr[2] <= wg_addr[3]; wg_data[2] <= wg_data[3];
+                wg_valid[3] <= 1'b0;
+            end
+
+            if (s4_v0) begin
+                if (s4_oob0) trap_oob <= 1'b1;
+                else if (s4_op0 == OP_STORE) begin
+                    if (!wg_valid[0])      begin wg_valid[0] <= 1'b1; wg_addr[0] <= s4_addr0; wg_data[0] <= s4_wdata0; end
+                    else if (!wg_valid[1]) begin wg_valid[1] <= 1'b1; wg_addr[1] <= s4_addr0; wg_data[1] <= s4_wdata0; end
+                    else if (!wg_valid[2]) begin wg_valid[2] <= 1'b1; wg_addr[2] <= s4_addr0; wg_data[2] <= s4_wdata0; end
+                    else                   begin wg_valid[3] <= 1'b1; wg_addr[3] <= s4_addr0; wg_data[3] <= s4_wdata0; end
+                    if (ENABLE_L1_DMA != 0) begin
+                        for (k = 0; k < 4; k = k + 1)
+                            if (l1_valid[k] && l1_tag[k] == s4_addr0[15:4])
+                                l1_data[{k[1:0], s4_addr0[3:0]}] <= s4_wdata0;
+                    end
+                    ret_inc = ret_inc + 3'd1;
+                end else if (s4_op0 != OP_NOP) begin
+                    rf[s4_rd0] <= s4_res0; ret_inc = ret_inc + 3'd1;
+                end
+            end
+
+            if (s4_v1 && s4_op1 != OP_NOP) begin rf[s4_rd1] <= s4_res1; ret_inc = ret_inc + 3'd1; end
+            if ((ENABLE_DSP_FPU != 0) && mul_s3_v)   begin rf[mul_s3_rd]   <= mul_s3_res;   reg_ready[mul_s3_rd]   <= 1'b1; ret_inc = ret_inc + 3'd1; end
+            if ((ENABLE_DSP_FPU != 0) && fpu_s3_v)   begin rf[fpu_s3_rd]   <= fpu_s3_res;   reg_ready[fpu_s3_rd]   <= 1'b1; ret_inc = ret_inc + 3'd1; end
+            if ((ENABLE_DSP_FPU != 0) && div_done_v) begin rf[div_done_rd] <= div_done_res; reg_ready[div_done_rd] <= 1'b1; ret_inc = ret_inc + 3'd1; end
+
+            // Load / Burst Fill Response
+            if (bus_resp_valid) begin
+                if (ENABLE_L1_DMA != 0) begin
+                    fill_way = l1_repl_ptr;
+                    l1_valid[fill_way] <= 1'b1;
+                    l1_tag[fill_way]   <= bus_resp_base[15:4];
+                    l1_data[{fill_way, 4'd0}]  <= bus_resp_w0;  l1_data[{fill_way, 4'd1}]  <= bus_resp_w1;
+                    l1_data[{fill_way, 4'd2}]  <= bus_resp_w2;  l1_data[{fill_way, 4'd3}]  <= bus_resp_w3;
+                    l1_data[{fill_way, 4'd4}]  <= bus_resp_w4;  l1_data[{fill_way, 4'd5}]  <= bus_resp_w5;
+                    l1_data[{fill_way, 4'd6}]  <= bus_resp_w6;  l1_data[{fill_way, 4'd7}]  <= bus_resp_w7;
+                    l1_data[{fill_way, 4'd8}]  <= bus_resp_w8;  l1_data[{fill_way, 4'd9}]  <= bus_resp_w9;
+                    l1_data[{fill_way, 4'd10}] <= bus_resp_w10; l1_data[{fill_way, 4'd11}] <= bus_resp_w11;
+                    l1_data[{fill_way, 4'd12}] <= bus_resp_w12; l1_data[{fill_way, 4'd13}] <= bus_resp_w13;
+                    l1_data[{fill_way, 4'd14}] <= bus_resp_w14; l1_data[{fill_way, 4'd15}] <= bus_resp_w15;
+                    l1_repl_ptr <= l1_repl_ptr + 2'd1;
+                end
+                if (!bus_resp_is_dma) begin
+                    rf[bus_resp_rd]        <= burst_sel_word;
+                    reg_ready[bus_resp_rd] <= 1'b1;
+                    ret_inc = ret_inc + 3'd1;
+                end
+            end
+
+            retired_cnt <= retired_cnt + {29'd0, ret_inc};
+        end
+    end
+endmodule
+
+// 3 Clean Product-Tier Wrappers (100% Same Single ISA!)
+module fmx_nano (
+    input wire clk, input wire rst_n,
+    input wire fetch_valid0, input wire [31:0] fetch_inst0,
+    input wire fetch_valid1, input wire [31:0] fetch_inst1,
+    output wire fetch_ready, input wire [15:0] arena_limit,
+    input wire [7:0] irq_lines, input wire [7:0] irq_mask, output wire irq_ack,
+    output wire bus_req_valid, input wire bus_req_ready, output wire [15:0] bus_req_addr, output wire [4:0] bus_req_rd,
+    input wire bus_resp_valid, input wire [4:0] bus_resp_rd, input wire [31:0] bus_resp_rdata,
+    output wire bus_st_valid, input wire bus_st_ready, output wire [15:0] bus_st_addr, output wire [31:0] bus_st_wdata,
+    output wire trap_oob, output wire [31:0] retired_cnt, output wire [31:0] cycle_cnt
+);
+    fmx_df_family #(.WIN_SLOTS(8), .ENABLE_DSP_FPU(0), .ENABLE_L1_DMA(0)) u_core (
+        .clk(clk), .rst_n(rst_n),
+        .fetch_valid0(fetch_valid0), .fetch_inst0(fetch_inst0), .fetch_pred0(1'b0),
+        .fetch_valid1(fetch_valid1), .fetch_inst1(fetch_inst1), .fetch_ready(fetch_ready),
+        .branch_flush(), .mispred_cnt(), .arena_limit(arena_limit),
+        .irq_lines(irq_lines), .irq_mask(irq_mask), .irq_ack(irq_ack), .irq_serviced_cnt(),
+        .dma_start(1'b0), .dma_src_base(16'd0), .dma_words(6'd0), .dma_busy(), .dma_done(),
+        .bus_req_valid(bus_req_valid), .bus_req_ready(bus_req_ready), .bus_req_addr(bus_req_addr),
+        .bus_req_is_dma(), .bus_req_rd(bus_req_rd), .bus_req_woff(),
+        .bus_resp_valid(bus_resp_valid), .bus_resp_is_dma(1'b0), .bus_resp_base(16'd0), .bus_resp_woff(4'd0),
+        .bus_resp_rd(bus_resp_rd), .bus_resp_w0(bus_resp_rdata),
+        .bus_resp_w1(32'd0), .bus_resp_w2(32'd0), .bus_resp_w3(32'd0), .bus_resp_w4(32'd0), .bus_resp_w5(32'd0),
+        .bus_resp_w6(32'd0), .bus_resp_w7(32'd0), .bus_resp_w8(32'd0), .bus_resp_w9(32'd0), .bus_resp_w10(32'd0),
+        .bus_resp_w11(32'd0), .bus_resp_w12(32'd0), .bus_resp_w13(32'd0), .bus_resp_w14(32'd0), .bus_resp_w15(32'd0),
+        .bus_st_valid(bus_st_valid), .bus_st_ready(bus_st_ready), .bus_st_addr(bus_st_addr), .bus_st_wdata(bus_st_wdata),
+        .trap_oob(trap_oob), .retired_cnt(retired_cnt), .cycle_cnt(cycle_cnt)
+    );
+endmodule
+
+module fmx_pro (
+    input wire clk, input wire rst_n,
+    input wire fetch_valid0, input wire [31:0] fetch_inst0,
+    input wire fetch_valid1, input wire [31:0] fetch_inst1,
+    output wire fetch_ready, input wire [15:0] arena_limit,
+    input wire [7:0] irq_lines, input wire [7:0] irq_mask, output wire irq_ack, output wire [31:0] irq_serviced_cnt,
+    output wire bus_req_valid, input wire bus_req_ready, output wire [15:0] bus_req_addr, output wire [4:0] bus_req_rd,
+    input wire bus_resp_valid, input wire [4:0] bus_resp_rd, input wire [31:0] bus_resp_rdata,
+    output wire bus_st_valid, input wire bus_st_ready, output wire [15:0] bus_st_addr, output wire [31:0] bus_st_wdata,
+    output wire trap_oob, output wire [31:0] retired_cnt, output wire [31:0] cycle_cnt
+);
+    fmx_df_family #(.WIN_SLOTS(8), .ENABLE_DSP_FPU(1), .ENABLE_L1_DMA(0)) u_core (
+        .clk(clk), .rst_n(rst_n),
+        .fetch_valid0(fetch_valid0), .fetch_inst0(fetch_inst0), .fetch_pred0(1'b0),
+        .fetch_valid1(fetch_valid1), .fetch_inst1(fetch_inst1), .fetch_ready(fetch_ready),
+        .branch_flush(), .mispred_cnt(), .arena_limit(arena_limit),
+        .irq_lines(irq_lines), .irq_mask(irq_mask), .irq_ack(irq_ack), .irq_serviced_cnt(irq_serviced_cnt),
+        .dma_start(1'b0), .dma_src_base(16'd0), .dma_words(6'd0), .dma_busy(), .dma_done(),
+        .bus_req_valid(bus_req_valid), .bus_req_ready(bus_req_ready), .bus_req_addr(bus_req_addr),
+        .bus_req_is_dma(), .bus_req_rd(bus_req_rd), .bus_req_woff(),
+        .bus_resp_valid(bus_resp_valid), .bus_resp_is_dma(1'b0), .bus_resp_base(16'd0), .bus_resp_woff(4'd0),
+        .bus_resp_rd(bus_resp_rd), .bus_resp_w0(bus_resp_rdata),
+        .bus_resp_w1(32'd0), .bus_resp_w2(32'd0), .bus_resp_w3(32'd0), .bus_resp_w4(32'd0), .bus_resp_w5(32'd0),
+        .bus_resp_w6(32'd0), .bus_resp_w7(32'd0), .bus_resp_w8(32'd0), .bus_resp_w9(32'd0), .bus_resp_w10(32'd0),
+        .bus_resp_w11(32'd0), .bus_resp_w12(32'd0), .bus_resp_w13(32'd0), .bus_resp_w14(32'd0), .bus_resp_w15(32'd0),
+        .bus_st_valid(bus_st_valid), .bus_st_ready(bus_st_ready), .bus_st_addr(bus_st_addr), .bus_st_wdata(bus_st_wdata),
+        .trap_oob(trap_oob), .retired_cnt(retired_cnt), .cycle_cnt(cycle_cnt)
+    );
+endmodule
+
+module fmx_ultra (
+    input wire clk, input wire rst_n,
+    input wire fetch_valid0, input wire [31:0] fetch_inst0, input wire fetch_pred0,
+    input wire fetch_valid1, input wire [31:0] fetch_inst1,
+    output wire fetch_ready, output wire branch_flush, output wire [31:0] mispred_cnt,
+    input wire [15:0] arena_limit,
+    input wire [7:0] irq_lines, input wire [7:0] irq_mask, output wire irq_ack,
+    input wire dma_start, input wire [15:0] dma_src_base, input wire [5:0] dma_words,
+    output wire dma_busy, output wire dma_done,
+    output wire bus_req_valid, input wire bus_req_ready, output wire [15:0] bus_req_addr,
+    output wire bus_req_is_dma, output wire [4:0] bus_req_rd, output wire [3:0] bus_req_woff,
+    input wire bus_resp_valid, input wire bus_resp_is_dma, input wire [15:0] bus_resp_base,
+    input wire [3:0] bus_resp_woff, input wire [4:0] bus_resp_rd,
+    input wire [31:0] bus_resp_w0,  input wire [31:0] bus_resp_w1,  input wire [31:0] bus_resp_w2,  input wire [31:0] bus_resp_w3,
+    input wire [31:0] bus_resp_w4,  input wire [31:0] bus_resp_w5,  input wire [31:0] bus_resp_w6,  input wire [31:0] bus_resp_w7,
+    input wire [31:0] bus_resp_w8,  input wire [31:0] bus_resp_w9,  input wire [31:0] bus_resp_w10, input wire [31:0] bus_resp_w11,
+    input wire [31:0] bus_resp_w12, input wire [31:0] bus_resp_w13, input wire [31:0] bus_resp_w14, input wire [31:0] bus_resp_w15,
+    output wire bus_st_valid, input wire bus_st_ready, output wire [15:0] bus_st_addr, output wire [31:0] bus_st_wdata,
+    output wire trap_oob, output wire [31:0] retired_cnt, output wire [31:0] cycle_cnt
+);
+    fmx_df_family #(.WIN_SLOTS(16), .ENABLE_DSP_FPU(1), .ENABLE_L1_DMA(1)) u_core (
+        .clk(clk), .rst_n(rst_n),
+        .fetch_valid0(fetch_valid0), .fetch_inst0(fetch_inst0), .fetch_pred0(fetch_pred0),
+        .fetch_valid1(fetch_valid1), .fetch_inst1(fetch_inst1), .fetch_ready(fetch_ready),
+        .branch_flush(branch_flush), .mispred_cnt(mispred_cnt), .arena_limit(arena_limit),
+        .irq_lines(irq_lines), .irq_mask(irq_mask), .irq_ack(irq_ack), .irq_serviced_cnt(),
+        .dma_start(dma_start), .dma_src_base(dma_src_base), .dma_words(dma_words), .dma_busy(dma_busy), .dma_done(dma_done),
+        .bus_req_valid(bus_req_valid), .bus_req_ready(bus_req_ready), .bus_req_addr(bus_req_addr),
+        .bus_req_is_dma(bus_req_is_dma), .bus_req_rd(bus_req_rd), .bus_req_woff(bus_req_woff),
+        .bus_resp_valid(bus_resp_valid), .bus_resp_is_dma(bus_resp_is_dma), .bus_resp_base(bus_resp_base),
+        .bus_resp_woff(bus_resp_woff), .bus_resp_rd(bus_resp_rd),
+        .bus_resp_w0(bus_resp_w0),   .bus_resp_w1(bus_resp_w1),   .bus_resp_w2(bus_resp_w2),   .bus_resp_w3(bus_resp_w3),
+        .bus_resp_w4(bus_resp_w4),   .bus_resp_w5(bus_resp_w5),   .bus_resp_w6(bus_resp_w6),   .bus_resp_w7(bus_resp_w7),
+        .bus_resp_w8(bus_resp_w8),   .bus_resp_w9(bus_resp_w9),   .bus_resp_w10(bus_resp_w10), .bus_resp_w11(bus_resp_w11),
+        .bus_resp_w12(bus_resp_w12), .bus_resp_w13(bus_resp_w13), .bus_resp_w14(bus_resp_w14), .bus_resp_w15(bus_resp_w15),
+        .bus_st_valid(bus_st_valid), .bus_st_ready(bus_st_ready), .bus_st_addr(bus_st_addr), .bus_st_wdata(bus_st_wdata),
+        .trap_oob(trap_oob), .retired_cnt(retired_cnt), .cycle_cnt(cycle_cnt)
+    );
+endmodule

@@ -1,0 +1,6 @@
+out/
+build_verilator/
+*.vcd
+*.fst
+*.vvp
+__pycache__/
