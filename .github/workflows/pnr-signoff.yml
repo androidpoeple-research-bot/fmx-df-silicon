@@ -57,7 +57,7 @@ jobs:
         top: ${{ fromJson(needs.plan.outputs.tops) }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Generate OpenROAD-flow-scripts config and SDC
         env:
@@ -65,7 +65,7 @@ jobs:
           CLK_PERIOD_NS: ${{ inputs.clk_period_ns }}
           CORE_UTIL: ${{ inputs.core_utilization }}
         run: |
-          mkdir -p pnr_cfg out
+          mkdir -p pnr_cfg out/results out/logs out/reports
           cat > pnr_cfg/constraint.sdc << EOF
           set clk_name core_clock
           set clk_port [get_ports {clk}]
@@ -85,10 +85,6 @@ jobs:
           export CORE_MARGIN = 2
           export PLACE_DENSITY_LB_ADDON = 0.20
           export SYNTH_HIERARCHICAL = 0
-          export RESULTS_DIR = /work/out/results
-          export LOGS_DIR = /work/out/logs
-          export REPORTS_DIR = /work/out/reports
-          export OBJECTS_DIR = /work/out/objects
           EOF
 
           cat pnr_cfg/config.mk
@@ -111,8 +107,19 @@ jobs:
               fi
               echo "Using ORFS flow dir: $FLOW_DIR"
               cd "$FLOW_DIR"
-              make DESIGN_CONFIG=/work/pnr_cfg/config.mk -j"$(nproc)" 2>&1 | tee /work/out/orfs_build.log
+              mkdir -p "results/nangate45/${PNR_TOP}/base" \
+                       "logs/nangate45/${PNR_TOP}/base" \
+                       "reports/nangate45/${PNR_TOP}/base" \
+                       "objects/nangate45/${PNR_TOP}/base"
+              set +e
+              make DESIGN_CONFIG=/work/pnr_cfg/config.mk 2>&1 | tee /work/out/orfs_build.log
+              MAKE_RC="${PIPESTATUS[0]}"
+              set -e
+              cp -a "results/nangate45/${PNR_TOP}/base/." /work/out/results/ 2>/dev/null || true
+              cp -a "logs/nangate45/${PNR_TOP}/base/." /work/out/logs/ 2>/dev/null || true
+              cp -a "reports/nangate45/${PNR_TOP}/base/." /work/out/reports/ 2>/dev/null || true
               chmod -R a+rX /work/out
+              exit "$MAKE_RC"
             '
 
       - name: Parse Post-Route Signoff metrics (Timing, Area, Power, Wirelength, DRC)
@@ -211,7 +218,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload PnR signoff artifacts (Reports, SPEF, Netlist, GDSII)
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: pnr-nangate45-${{ matrix.top }}
