@@ -177,11 +177,12 @@ jobs:
         run: |
           LIB_URL="https://raw.githubusercontent.com/The-OpenROAD-Project/OpenROAD-flow-scripts/master/flow/platforms/nangate45/lib/NangateOpenCellLibrary_typical.lib"
           curl -fsSL --retry 3 "$LIB_URL" -o /tmp/nangate45.lib
+          printf 'strash\ndretime\nmap\ntopo\nstime\n' > /tmp/abc_sta.script
           yosys -p "
             read_verilog rtl/fmx_df_family.v;
             synth -top ${SYNTH_TOP} -flatten -noabc;
             dfflibmap -liberty /tmp/nangate45.lib;
-            abc -liberty /tmp/nangate45.lib -script '+strash;dretime;map;topo;stime';
+            abc -liberty /tmp/nangate45.lib -script /tmp/abc_sta.script;
             stat -liberty /tmp/nangate45.lib
           " | tee "out/${SYNTH_TOP}_nangate45.log"
           python3 - "out/${SYNTH_TOP}_nangate45.log" "out/${SYNTH_TOP}_sta.log" << 'EOF'
