@@ -4,12 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       tier:
-        description: "Target core tier to run full RTL-to-GDSII PnR"
+        description: "Target core or NoC tier to run full RTL-to-GDSII PnR"
         required: true
-        default: all
+        default: all_v2
         type: choice
         options:
+          - all_v2
           - all
+          - fmx_nano_top
+          - fmx_pro_top
+          - fmx_ultra_top
+          - fmx_cap_noc
           - fmx_nano
           - fmx_pro
           - fmx_ultra
@@ -40,7 +45,9 @@ jobs:
         env:
           INPUT_TIER: ${{ inputs.tier }}
         run: |
-          if [ "${INPUT_TIER}" = "all" ]; then
+          if [ "${INPUT_TIER}" = "all_v2" ]; then
+            echo 'tops=["fmx_nano_top","fmx_pro_top","fmx_ultra_top","fmx_cap_noc"]' >> "$GITHUB_OUTPUT"
+          elif [ "${INPUT_TIER}" = "all" ]; then
             echo 'tops=["fmx_nano","fmx_pro","fmx_ultra"]' >> "$GITHUB_OUTPUT"
           else
             printf 'tops=["%s"]\n' "${INPUT_TIER}" >> "$GITHUB_OUTPUT"
@@ -60,12 +67,109 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Generate OpenROAD-flow-scripts config and SDC
+        id: gen-cfg
         env:
           PNR_TOP: ${{ matrix.top }}
           CLK_PERIOD_NS: ${{ inputs.clk_period_ns }}
           CORE_UTIL: ${{ inputs.core_utilization }}
         run: |
+          set -euo pipefail
           mkdir -p pnr_cfg out/results out/logs out/reports
+
+          V2_LEAVES="/work/rtl/v2/fmx_v2_rvc_dec.v /work/rtl/v2/fmx_v2_alu_bchk.v /work/rtl/v2/fmx_v2_csr_epoch.v /work/rtl/v2/fmx_v2_dsp_fpu.v /work/rtl/v2/fmx_v2_zcmp_fsm.v"
+          DESIGN_NAME="${PNR_TOP}"
+
+          case "${PNR_TOP}" in
+            fmx_nano|fmx_pro|fmx_ultra)
+              VERILOG_FILES="/work/rtl/fmx_df_family.v"
+              ;;
+            fmx_nano_top)
+              VERILOG_FILES="${V2_LEAVES} /work/rtl/v2/fmx_nano_top.v"
+              ;;
+            fmx_pro_top)
+              VERILOG_FILES="${V2_LEAVES} /work/rtl/v2/fmx_pro_top.v"
+              ;;
+            fmx_ultra_top)
+              # 1KB L1 stdcell proxy preserves the full 6-stage dual-issue + MSHR + BTB/GShare/RAS + FPU/DSP/BCHK pipeline
+              # without mapping 16KB of SRAM arrays into 131k standard-cell flip-flops.
+              DESIGN_NAME="fmx_ultra_top_pnr"
+              cat > pnr_cfg/fmx_ultra_top_pnr.v << 'VWRAP'
+          `timescale 1ns/1ps
+          module fmx_ultra_top_pnr (
+              input  wire        clk,
+              input  wire        rst_n,
+              output wire        noc_req_valid,
+              input  wire        noc_req_ready,
+              output wire        noc_req_we,
+              output wire [31:0] noc_req_addr,
+              output wire [63:0] noc_req_wdata,
+              output wire [7:0]  noc_req_wstrb,
+              output wire [15:0] noc_req_epoch,
+              output wire [1:0]  noc_req_len,
+              output wire [1:0]  noc_req_id,
+              input  wire        noc_resp_valid,
+              output wire        noc_resp_ready,
+              input  wire [63:0] noc_resp_rdata,
+              input  wire [1:0]  noc_resp_id,
+              input  wire [1:0]  noc_resp_beat,
+              input  wire        noc_resp_last,
+              input  wire        noc_resp_err,
+              input  wire        noc_resp_epoch_err,
+              input  wire        ext_irq,
+              output wire [63:0] retired_cnt,
+              output wire [31:0] dual_issue_cnt,
+              output wire [31:0] mshr_coalesce_cnt,
+              output wire [31:0] bpred_mispred_cnt,
+              output wire        trap_pulse,
+              output wire [31:0] trap_cause_out,
+              output wire [15:0] active_epoch_out,
+              output wire        eprev_stall_out
+          );
+              fmx_ultra_top #(.L1_KB(1)) u_core (
+                  .clk                (clk),
+                  .rst_n              (rst_n),
+                  .noc_req_valid      (noc_req_valid),
+                  .noc_req_ready      (noc_req_ready),
+                  .noc_req_we         (noc_req_we),
+                  .noc_req_addr       (noc_req_addr),
+                  .noc_req_wdata      (noc_req_wdata),
+                  .noc_req_wstrb      (noc_req_wstrb),
+                  .noc_req_epoch      (noc_req_epoch),
+                  .noc_req_len        (noc_req_len),
+                  .noc_req_id         (noc_req_id),
+                  .noc_resp_valid     (noc_resp_valid),
+                  .noc_resp_ready     (noc_resp_ready),
+                  .noc_resp_rdata     (noc_resp_rdata),
+                  .noc_resp_id        (noc_resp_id),
+                  .noc_resp_beat      (noc_resp_beat),
+                  .noc_resp_last      (noc_resp_last),
+                  .noc_resp_err       (noc_resp_err),
+                  .noc_resp_epoch_err (noc_resp_epoch_err),
+                  .ext_irq            (ext_irq),
+                  .retired_cnt        (retired_cnt),
+                  .dual_issue_cnt     (dual_issue_cnt),
+                  .mshr_coalesce_cnt  (mshr_coalesce_cnt),
+                  .bpred_mispred_cnt  (bpred_mispred_cnt),
+                  .trap_pulse         (trap_pulse),
+                  .trap_cause_out     (trap_cause_out),
+                  .active_epoch_out   (active_epoch_out),
+                  .eprev_stall_out    (eprev_stall_out)
+              );
+          endmodule
+          VWRAP
+              VERILOG_FILES="${V2_LEAVES} /work/rtl/v2/fmx_ultra_top.v /work/pnr_cfg/fmx_ultra_top_pnr.v"
+              ;;
+            fmx_cap_noc)
+              VERILOG_FILES="/work/rtl/fmx_cap_noc.v"
+              ;;
+            *)
+              echo "Unsupported PnR target: ${PNR_TOP}" >&2
+              exit 1
+              ;;
+          esac
+
+          echo "design_name=${DESIGN_NAME}" >> "$GITHUB_OUTPUT"
+
           cat > pnr_cfg/constraint.sdc << EOF
           set clk_name core_clock
           set clk_port [get_ports {clk}]
@@ -76,9 +180,9 @@ jobs:
           EOF
 
           cat > pnr_cfg/config.mk << EOF
-          export DESIGN_NAME = ${PNR_TOP}
+          export DESIGN_NAME = ${DESIGN_NAME}
           export PLATFORM = nangate45
-          export VERILOG_FILES = /work/rtl/fmx_df_family.v
+          export VERILOG_FILES = ${VERILOG_FILES}
           export SDC_FILE = /work/pnr_cfg/constraint.sdc
           export CORE_UTILIZATION = ${CORE_UTIL}
           export CORE_ASPECT_RATIO = 1
@@ -92,12 +196,12 @@ jobs:
 
       - name: Run full RTL-to-GDSII flow in OpenROAD-flow-scripts (Nangate45)
         env:
-          PNR_TOP: ${{ matrix.top }}
+          DESIGN_NAME: ${{ steps.gen-cfg.outputs.design_name }}
         run: |
           docker pull openroad/orfs:latest
           docker run --rm \
             -v "${PWD}:/work" \
-            -e "PNR_TOP=${PNR_TOP}" \
+            -e "DESIGN_NAME=${DESIGN_NAME}" \
             openroad/orfs:latest \
             bash -lc '
               set -euo pipefail
@@ -107,17 +211,17 @@ jobs:
               fi
               echo "Using ORFS flow dir: $FLOW_DIR"
               cd "$FLOW_DIR"
-              mkdir -p "results/nangate45/${PNR_TOP}/base" \
-                       "logs/nangate45/${PNR_TOP}/base" \
-                       "reports/nangate45/${PNR_TOP}/base" \
-                       "objects/nangate45/${PNR_TOP}/base"
+              mkdir -p "results/nangate45/${DESIGN_NAME}/base" \
+                       "logs/nangate45/${DESIGN_NAME}/base" \
+                       "reports/nangate45/${DESIGN_NAME}/base" \
+                       "objects/nangate45/${DESIGN_NAME}/base"
               set +e
               make DESIGN_CONFIG=/work/pnr_cfg/config.mk 2>&1 | tee /work/out/orfs_build.log
               MAKE_RC="${PIPESTATUS[0]}"
               set -e
-              cp -a "results/nangate45/${PNR_TOP}/base/." /work/out/results/ 2>/dev/null || true
-              cp -a "logs/nangate45/${PNR_TOP}/base/." /work/out/logs/ 2>/dev/null || true
-              cp -a "reports/nangate45/${PNR_TOP}/base/." /work/out/reports/ 2>/dev/null || true
+              cp -a "results/nangate45/${DESIGN_NAME}/base/." /work/out/results/ 2>/dev/null || true
+              cp -a "logs/nangate45/${DESIGN_NAME}/base/." /work/out/logs/ 2>/dev/null || true
+              cp -a "reports/nangate45/${DESIGN_NAME}/base/." /work/out/reports/ 2>/dev/null || true
               chmod -R a+rX /work/out
               exit "$MAKE_RC"
             '

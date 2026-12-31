@@ -57,7 +57,7 @@ module fmx_ultra_top #(
     localparam integer LINE_BITS    = 256;
     localparam integer L1_BYTES     = L1_KB * 1024;
     localparam integer L1_LINES     = L1_BYTES / LINE_BYTES; // 256 for 8KB, 512 for 16KB
-    localparam integer IDX_BITS     = (L1_KB == 16) ? 9 : 8;
+    localparam integer IDX_BITS     = (L1_KB == 16) ? 9 : (L1_KB == 8) ? 8 : (L1_KB == 4) ? 7 : (L1_KB == 2) ? 6 : 5;
     localparam integer TAG_BITS     = 32 - IDX_BITS - 5;
 
     // Trap causes (per shared contract)
