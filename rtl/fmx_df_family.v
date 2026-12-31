@@ -151,7 +151,13 @@ module fmx_df_family #(
     // Registered 32-bit in-flight masks (eliminates 5-bit comparators off critical path)
     reg [31:0] s2_inf_mask, s3_inf_mask, s4_inf_mask;
 
-    // Stage 1A -> 1B L1 Tag-Lookup Pipeline Register (Ultra)
+    // Stage 1A -> 1B Registered AGU (Ultra) and Stage 1B -> 1C L1 Tag-Lookup Pipeline Register (Ultra)
+    reg        l1a_v, l1a_agu_done;
+    reg [4:0]  l1a_rs1, l1a_rd;
+    reg [12:0] l1a_imm;
+    reg [15:0] l1a_addr_q;
+    reg        l1a_oob_q;
+
     reg        l1q_v;
     reg [15:0] l1q_addr;
     reg [4:0]  l1q_rd;
@@ -240,7 +246,7 @@ module fmx_df_family #(
             wire [4:0] rs2_g = slot_inst[g][17:13];
             wire base_ok   = !slot_is_load[g] || !alu_inflight[rs1_g];
             wire unit_ok   = !slot_is_div[g]  || !div_inflight;
-            wire bus_ok    = !slot_is_load[g] || bus_can_issue;
+            wire bus_ok    = !slot_is_load[g] || (DEEP_ULTRA_PIPE ? (!l1a_v || !l1q_v) : bus_can_issue);
             // Ultra (5-stage): 1-cycle interlock on s2_inf_mask so fwd_val reads 100% registered sources
             wire ex_haz    = DEEP_ULTRA_PIPE && (
                                  (slot_need_rs1[g] && s2_inf_mask[rs1_g]) ||
@@ -439,25 +445,30 @@ module fmx_df_family #(
     wire [31:0] iss0_inf_bit = (!iss0_is_ld && iss0_en && (iss0_op != OP_STORE) && (iss0_op != OP_BNE))
                                ? (32'd1 << iss0_inst[27:23]) : 32'd0;
     wire [31:0] iss1_inf_bit = iss1_en ? (32'd1 << slot_inst[iss1_idx][27:23]) : 32'd0;
-    wire [15:0] early_addr = rf[iss0_inst[22:18]][15:0] + {3'd0, iss0_inst[12:0]};
-    wire        early_oob  = iss0_is_ld && (early_addr >= arena_limit);
+    // Nano/Pro Stage 1A Early AGU (constant-folded off on Ultra where AGU moves to Stage 1B)
+    wire [15:0] early_addr = (!DEEP_ULTRA_PIPE) ? (rf[iss0_inst[22:18]][15:0] + {3'd0, iss0_inst[12:0]}) : 16'd0;
+    wire        early_oob  = (!DEEP_ULTRA_PIPE) && iss0_is_ld && (early_addr >= arena_limit);
 
-    // Optional Ultra 4-Line 64B Burst L1 Hit Check (Stage 1B: registered l1q_addr)
-    reg        l1_hit;
-    reg [1:0]  l1_hit_way;
-    integer w;
-    always @(*) begin
-        l1_hit = 1'b0; l1_hit_way = 2'd0;
-        if (ENABLE_L1_DMA != 0) begin
-            for (w = 0; w < 4; w = w + 1) begin
-                if (l1_valid[w] && l1_tag[w] == l1q_addr[15:4]) begin
-                    l1_hit = 1'b1;
-                    l1_hit_way = w[1:0];
-                end
-            end
-        end
-    end
-    // Stage 1B (Ultra): Registered Store-to-Load Forwarding from S4 store + Write-Gate (newest-first)
+    // Ultra Stage 1B Registered AGU (decoupled from Stage 1A arbiter)
+    wire [15:0] l1a_addr_comb = DEEP_ULTRA_PIPE ? (rf[l1a_rs1][15:0] + {3'd0, l1a_imm}) : 16'd0;
+    wire        l1a_oob_comb  = DEEP_ULTRA_PIPE && (l1a_addr_comb >= arena_limit);
+
+    // Optional Ultra 4-Line 64B Burst L1 Hit Check (Stage 1C: registered l1q_addr)
+    // Parallel 4x16:1 per-way word pre-mux driven directly by registered l1q_addr[3:0],
+    // keeping 12-bit tag comparators strictly off the word-mux path.
+    wire [3:0]  l1_way_hit;
+    assign l1_way_hit[0] = (ENABLE_L1_DMA != 0) && l1_valid[0] && (l1_tag[0] == l1q_addr[15:4]);
+    assign l1_way_hit[1] = (ENABLE_L1_DMA != 0) && l1_valid[1] && (l1_tag[1] == l1q_addr[15:4]);
+    assign l1_way_hit[2] = (ENABLE_L1_DMA != 0) && l1_valid[2] && (l1_tag[2] == l1q_addr[15:4]);
+    assign l1_way_hit[3] = (ENABLE_L1_DMA != 0) && l1_valid[3] && (l1_tag[3] == l1q_addr[15:4]);
+    wire        l1_hit = |l1_way_hit;
+
+    wire [31:0] l1_way_word0 = (ENABLE_L1_DMA != 0) ? l1_data[{2'd0, l1q_addr[3:0]}] : 32'd0;
+    wire [31:0] l1_way_word1 = (ENABLE_L1_DMA != 0) ? l1_data[{2'd1, l1q_addr[3:0]}] : 32'd0;
+    wire [31:0] l1_way_word2 = (ENABLE_L1_DMA != 0) ? l1_data[{2'd2, l1q_addr[3:0]}] : 32'd0;
+    wire [31:0] l1_way_word3 = (ENABLE_L1_DMA != 0) ? l1_data[{2'd3, l1q_addr[3:0]}] : 32'd0;
+
+    // Stage 1C (Ultra): Registered Store-to-Load Forwarding from S4 store + Write-Gate (newest-first)
     wire s4_st_v     = s4_v0 && !s4_oob0 && (s4_op0 == OP_STORE);
     wire wg_draining = wg_valid[0] && bus_st_ready;
     reg        wg_l1q_fwd_hit;
@@ -474,7 +485,11 @@ module fmx_df_family #(
         end
     end
 
-    wire [31:0] l1_hit_data  = (ENABLE_L1_DMA != 0) ? l1_data[{l1_hit_way, l1q_addr[3:0]}] : 32'd0;
+    // Single 4:1 root mux (highest-way priority matches original loop semantics)
+    wire [31:0] l1_hit_data  = l1_way_hit[3] ? l1_way_word3 :
+                               l1_way_hit[2] ? l1_way_word2 :
+                               l1_way_hit[1] ? l1_way_word1 :
+                               l1_way_hit[0] ? l1_way_word0 : 32'd0;
     wire        l1q_miss_req = (ENABLE_L1_DMA != 0) && l1q_v && !l1q_oob && !wg_l1q_fwd_hit && !l1_hit;
     wire        l1q_stall    = l1q_miss_req && !bus_can_issue;
 
@@ -623,6 +638,7 @@ module fmx_df_family #(
             s3_is_mul0 <= 0; s3_is_mac0 <= 0; s3_is_fpu0 <= 0; s3_is_fmul0 <= 0;
             s4_v0 <= 0; s4_v1 <= 0; s4_inf0 <= 0; s4_w0_r <= 0; s4_w1_r <= 0;
             s2_inf_mask <= 32'd0; s3_inf_mask <= 32'd0; s4_inf_mask <= 32'd0;
+            l1a_v <= 1'b0; l1a_agu_done <= 1'b0;
             l1q_v <= 1'b0;
             mul_s1_v <= 0; mul_s2_v <= 0; mul_s3_v <= 0;
             div_busy <= 0; div_done_v <= 0; div_cnt <= 0;
@@ -668,7 +684,7 @@ module fmx_df_family #(
                 end
             end
 
-            // STAGE 1B (Ultra): Registered Store-to-Load Forward / L1 Tag Lookup + Hit Retire / Miss Launch
+            // STAGE 1C (Ultra): Registered Store-to-Load Forward / L1 Tag Lookup + Hit Retire / Miss Launch
             if ((ENABLE_L1_DMA != 0) && l1q_v) begin
                 if (l1q_oob) begin
                     trap_oob <= 1'b1;
@@ -697,16 +713,32 @@ module fmx_df_family #(
                 end
             end
 
-            // STAGE 1A: Early AGU + Dispatch (Ultra splits L1 lookup into Stage 1B)
+            // STAGE 1B (Ultra): Registered AGU advance into Stage 1C (runs even during br_mispred).
+            // Unconditionally captures AGU result when l1q_stall is high so rf[l1a_rs1] is always read at T+1 (WAR-free).
+            if (DEEP_ULTRA_PIPE && l1a_v) begin
+                if (!l1q_stall) begin
+                    l1q_v        <= 1'b1;
+                    l1a_v        <= 1'b0;
+                    l1a_agu_done <= 1'b0;
+                end else if (!l1a_agu_done) begin
+                    l1a_agu_done <= 1'b1;
+                end
+            end
+
+            // STAGE 1A: Early AGU + Dispatch (Ultra splits Load into 1A Issue -> 1B AGU -> 1C Tag/Fwd/L1 Hit)
             if (!br_mispred) begin
                 if (iss0_is_ld) begin
                     s2_v0 <= 1'b0; s2_inf0 <= 1'b0; s2_is_div0 <= 1'b0;
-                    if (!l1q_stall) begin
+                    if (DEEP_ULTRA_PIPE) begin
+                        // slot_ready guarantees !l1a_v on Ultra (zero dependency on l1q_stall / bus_req_ready)
                         slot_valid[iss0_idx]        <= 1'b0;
                         reg_ready[iss0_inst[27:23]] <= 1'b0;
-                        if (ENABLE_L1_DMA != 0) begin
-                            l1q_v <= 1'b1;
-                        end else if (early_oob) begin
+                        l1a_v                       <= 1'b1;
+                        l1a_agu_done                <= 1'b0;
+                    end else if (!l1q_stall) begin
+                        slot_valid[iss0_idx]        <= 1'b0;
+                        reg_ready[iss0_inst[27:23]] <= 1'b0;
+                        if (early_oob) begin
                             trap_oob <= 1'b1;
                         end else begin
                             bus_req_valid  <= 1'b1;
@@ -763,6 +795,12 @@ module fmx_df_family #(
                     if (fetch_valid0 && f0_ok) slot_valid[f0_idx] <= 1'b1;
                     if (fetch_valid1 && f1_ok) slot_valid[f1_idx] <= 1'b1;
                 end
+            end else begin
+                s2_v0       <= 1'b0;
+                s2_v1       <= 1'b0;
+                s2_inf0     <= 1'b0;
+                s2_is_div0  <= 1'b0;
+                s2_inf_mask <= 32'd0;
             end
 
             // STAGE 2 -> STAGE 3 (pre-decode s2_op0/s2_op1 into 1-bit registered flags)
@@ -945,12 +983,24 @@ module fmx_df_family #(
                 end
             end
 
+            // Stage 1B (Ultra) AGU data capture/advance (unreset; guarded by l1a_v / l1a_agu_done / l1q_v)
+            if (DEEP_ULTRA_PIPE && l1a_v) begin
+                if (!l1q_stall) begin
+                    l1q_addr <= l1a_agu_done ? l1a_addr_q : l1a_addr_comb;
+                    l1q_oob  <= l1a_agu_done ? l1a_oob_q  : l1a_oob_comb;
+                    l1q_rd   <= l1a_rd;
+                end else if (!l1a_agu_done) begin
+                    l1a_addr_q <= l1a_addr_comb;
+                    l1a_oob_q  <= l1a_oob_comb;
+                end
+            end
+
             if (!br_mispred) begin
                 if (iss0_is_ld) begin
-                    if (!l1q_stall && (ENABLE_L1_DMA != 0)) begin
-                        l1q_addr <= early_addr;
-                        l1q_rd   <= iss0_inst[27:23];
-                        l1q_oob  <= early_oob;
+                    if (DEEP_ULTRA_PIPE) begin
+                        l1a_rs1 <= iss0_inst[22:18];
+                        l1a_imm <= iss0_inst[12:0];
+                        l1a_rd  <= iss0_inst[27:23];
                     end
                 end else if ((ENABLE_L1_DMA != 0) && !l1q_miss_req && dma_busy && bus_can_issue) begin
                     if (dma_rem_words <= 6'd16) begin
