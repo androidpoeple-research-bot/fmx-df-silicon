@@ -340,6 +340,7 @@ module tb_fmx_pro_v2;
             abort_mepc                = 32'd0;
             abort_cause               = 32'd0;
             repeat (4) @(posedge clk);
+            @(negedge clk);
             rst_n = 1'b1;
         end
     endtask
@@ -426,7 +427,6 @@ module tb_fmx_pro_v2;
 
         do_reset();
         wait (dut.gpr[5] == 32'hAA);
-        if (dut.gpr[3] !== 32'd42) $display("DBG T2 x1=%0h x2=%0h x3=%0h x4=%0h x13=%0h x18=%0h pc=%0h", dut.gpr[1], dut.gpr[2], dut.gpr[3], dut.gpr[4], dut.gpr[13], dut.gpr[18], dut.pc_reg);
         check_eq(dut.gpr[3],  32'd42,        "MUL 7*6");
         check_eq(dut.gpr[4],  32'd7,         "DIVU 42/6");
         check_eq(dut.gpr[13], 32'h7FFF_FFFF, "FMX.QADD32 saturate");

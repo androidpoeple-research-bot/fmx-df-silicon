@@ -290,7 +290,7 @@ module fmx_pro_top #(
         .op_sel     (idex_dsp_op),
         .rs1        (dsp_rs1_fwd),
         .rs2        (dsp_rs2_fwd),
-        .acc_in     (dsp_acc[31:0]),
+        .acc_in     ((exmem_valid && !trap_taken && exmem_csr_wr && (exmem_csr_addr == CSR_DSP_ACCL)) ? exmem_csr_wdata : dsp_acc[31:0]),
         .busy       (dsp_busy),
         .resp_valid (dsp_resp_valid),
         .resp_data  (dsp_resp_data),
@@ -633,7 +633,7 @@ module fmx_pro_top #(
     // =========================================================================
     // Split 0-Wait-State I-TCM, D-TCM & 64-bit Cap-NoC Outputs
     // =========================================================================
-    assign itcm_req  = rst_n && !zcmp_active;
+    assign itcm_req  = !zcmp_active;
     assign itcm_addr = pc_reg;
 
     // D-TCM mux: Zcmp FSM owns port when active, otherwise EX/MEM stage
