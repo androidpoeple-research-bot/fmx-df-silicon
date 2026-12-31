@@ -389,6 +389,7 @@ module tb_fmx_ultra_v2;
         // ---------------------------------------------------------------------
         $display("[TEST 5] 2-entry MSHR coalescing same 32B line");
         apply_reset();
+        #1;
         dut.gpr[1] = 32'h0000_0400; // Same 32B line (0x400..0x41F)
         dut.gpr[2] = 32'h0000_0404; // Second miss to same 32B line
         dut.ic_valid[0] = 1'b1;
@@ -414,7 +415,6 @@ module tb_fmx_ultra_v2;
         bus_rd_before = bus_rd_req_cnt;
         repeat (20) @(posedge clk);
         check_cond(mshr_coalesce_cnt > prev_coalesce, "Expected MSHR coalesce counter increment");
-        if ((bus_rd_req_cnt - bus_rd_before) != 1) $display("DBG T5 bus_rd_delta=%0d coal_delta=%0d pc=%0h mshr0=%0b:%0h mshr1=%0b:%0h", bus_rd_req_cnt - bus_rd_before, mshr_coalesce_cnt - prev_coalesce, dut.pc_q, dut.mshr_valid[0], {dut.mshr_line_addr[0], 5'd0}, dut.mshr_valid[1], {dut.mshr_line_addr[1], 5'd0});
         check_cond((bus_rd_req_cnt - bus_rd_before) == 1, "Expected 1 Cap-NoC line fill for 2 coalesced misses");
 
         // ---------------------------------------------------------------------

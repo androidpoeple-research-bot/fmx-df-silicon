@@ -315,6 +315,9 @@ module fmx_pro_top #(
     wire zcmp_addr_in_dtcm = (zcmp_uop_mem_addr >= DTCM_BASE) &&
                              (zcmp_uop_mem_addr < (DTCM_BASE + DTCM_SIZE));
 
+    wire zcmp_wait_drain = ifid_valid && ifid_is_zcmp && !zcmp_active &&
+                           (idex_valid || exmem_valid || noc_pending);
+
     assign zcmp_start_valid = ifid_valid && ifid_is_zcmp && !zcmp_active &&
                               !idex_valid && !exmem_valid && !noc_pending &&
                               !trap_taken;
@@ -1217,8 +1220,8 @@ module fmx_pro_top #(
                     pc_reg     <= ex_redirect_target;
                     ifid_valid <= 1'b0;
                     idex_valid <= 1'b0;
-                end else if (load_use_hazard) begin
-                    // Insert bubble into ID/EX, hold IF/ID and PC
+                end else if (load_use_hazard || zcmp_wait_drain) begin
+                    // Insert bubble into ID/EX, hold IF/ID and PC while older ops drain
                     idex_valid <= 1'b0;
                 end else begin
                     // ID -> ID/EX
