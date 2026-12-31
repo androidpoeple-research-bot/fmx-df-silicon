@@ -1,8 +1,16 @@
-# FMX-DF ISA Reference Manual (v1.1)
+# FMX-DF ISA Reference Manual (`v2026.12.31-isa1.1`)
 
-**Status:** Draft / Implementation Complete (`feat/isa-v1.1-compiler-complete`)  
+**Release Tag (GOV-08):** `v2026.12.31-isa1.1`  
+**Binary Contract (Layer-2 SemVer):** `ISA 1.1.0`  
+**Status:** Implementation Complete (`docs/calver-isa-versioning`, aligned with `origin/main` `135dd06`)  
 **Compatibility:** 100% binary backward-compatible with FMX-DF ISA v1.0 (`OP_NOP = 0` .. `OP_BNE = 12`, `rd = 0` for `BNE`)  
 **Total Instructions:** 36 orthogonal instructions (13 base v1.0 + 23 new v1.1)
+
+### Versioning Policy (Timestamp-First CalVer + Binary SemVer)
+
+- **Layer 1 — Timestamp-First Release Tag (`GOV-08`):** Human-facing documentation, assembler release banners, and repository release tags follow `vYYYY.MM.DD-<suffix>` (e.g., `v2026.12.31-isa1.1`).
+- **Layer 2 — Internal Binary SemVer Contract:** Machine-level instruction encoding compatibility is tracked with `ISA 1.1.0` (`major.minor.patch`). Backward-compatible opcode/sub-op additions increment `minor`; breaking encoding changes increment `major`.
+- **Verification CLI:** `python3 tools/fmx_asm.py --version` prints `fmx_asm v2026.12.31-isa1.1 (ISA 1.1.0)`.
 
 ---
 

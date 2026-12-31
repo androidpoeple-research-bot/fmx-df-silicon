@@ -1,6 +1,6 @@
 `timescale 1ns/1ps
 
-// Self-checking Verilog-2005 testbench for FMX-DF ISA v1.1
+// Self-checking Verilog-2005 testbench for FMX-DF ISA v2026.12.31-isa1.1 (ISA 1.1.0)
 // Exercises:
 //   - OP_ALU_EXT (13): SUB, AND, OR, SLL, SRL, SRA, SLT, SLTU, ROR, CZERO.EQZ, CZERO.NEZ, MINU, MAXU
 //   - OP_LUI     (14): LUI (upper 13 bits [31:19])
