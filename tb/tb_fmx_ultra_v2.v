@@ -404,6 +404,12 @@ module tb_fmx_ultra_v2;
             dut.ic_data[k]  = {8{32'h0000_0013}};
         end
 
+        dut.mshr_valid[0]  = 1'b0;
+        dut.mshr_issued[0] = 1'b0;
+        dut.mshr_valid[1]  = 1'b0;
+        dut.mshr_issued[1] = 1'b0;
+        dut.noc_active     = 1'b0;
+        rsp_busy           = 1'b0;
         prev_coalesce = mshr_coalesce_cnt;
         bus_rd_before = bus_rd_req_cnt;
         repeat (20) @(posedge clk);

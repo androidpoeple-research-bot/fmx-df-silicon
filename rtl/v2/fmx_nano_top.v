@@ -311,7 +311,7 @@ module fmx_nano_top #(
         ex_alu_op = ALU_ADD;
         ex_alu_a  = op_rs1;
         ex_alu_b  = op_rs2;
-        if (id_valid && !id_illegal_c && !id_imem_err) begin
+        if (id_valid) begin
             case (dec_opcode)
                 OPC_OP_IMM: begin
                     ex_alu_a = op_rs1;
