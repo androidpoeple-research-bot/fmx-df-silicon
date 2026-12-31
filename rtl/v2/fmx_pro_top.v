@@ -507,12 +507,7 @@ module fmx_pro_top #(
         end
     end
 
-    wire ex_redirect = idex_valid && !ex_stall && !zcmp_active && (
-                           branch_taken || idex_is_jal || idex_is_jalr
-                       );
-
-    wire [31:0] ex_redirect_target = idex_is_jalr ? ((fwd_rs1 + idex_imm) & 32'hFFFF_FFFE) :
-                                                    (idex_pc + idex_imm);
+    // (ex_redirect defined below after CSR write decode to serialize HWLP CSRs)
 
     // CSR read mux (local CSRs + fmx_v2_csr_epoch)
     wire [11:0] ex_csr_addr = idex_inst[31:20];
@@ -553,6 +548,19 @@ module fmx_pro_top #(
             endcase
         end
     end
+
+    wire ex_csr_is_hwlp = (ex_csr_addr == CSR_LP0_START) || (ex_csr_addr == CSR_LP0_END) ||
+                          (ex_csr_addr == CSR_LP0_CNT)   || (ex_csr_addr == CSR_LP1_START) ||
+                          (ex_csr_addr == CSR_LP1_END)   || (ex_csr_addr == CSR_LP1_CNT);
+    wire ex_hwlp_csr_wr = idex_valid && !ex_stall && !zcmp_active && ex_csr_wr_en && ex_csr_is_hwlp;
+
+    wire ex_redirect = idex_valid && !ex_stall && !zcmp_active && (
+                           branch_taken || idex_is_jal || idex_is_jalr || ex_hwlp_csr_wr
+                       );
+
+    wire [31:0] ex_redirect_target = ex_hwlp_csr_wr ? (idex_pc + (idex_is_16b ? 32'd2 : 32'd4)) :
+                                     idex_is_jalr   ? ((fwd_rs1 + idex_imm) & 32'hFFFF_FFFE) :
+                                                      (idex_pc + idex_imm);
 
     // Commit-stage trap arbitration (strictly beats csr_wr_en!)
     wire exmem_dtcm_fault = exmem_valid && exmem_mem_en && exmem_addr_in_dtcm && dtcm_fault;
@@ -1100,17 +1108,22 @@ module fmx_pro_top #(
                 if (exmem_csr_wr) begin
                     case (exmem_csr_addr)
                         CSR_FFLAGS:    fflags_csr      <= exmem_csr_wdata[4:0];
-                        CSR_LP0_START: lp0_start       <= exmem_csr_wdata;
-                        CSR_LP0_END:   lp0_end         <= exmem_csr_wdata;
-                        CSR_LP0_CNT:   lp0_cnt         <= exmem_csr_wdata;
-                        CSR_LP1_START: lp1_start       <= exmem_csr_wdata;
-                        CSR_LP1_END:   lp1_end         <= exmem_csr_wdata;
-                        CSR_LP1_CNT:   lp1_cnt         <= exmem_csr_wdata;
                         CSR_DSP_ACCL:  dsp_acc[31:0]   <= exmem_csr_wdata;
                         CSR_DSP_ACCH:  dsp_acc[63:32]  <= exmem_csr_wdata;
                         default: ;
                     endcase
                 end
+            end
+            if (ex_hwlp_csr_wr && !trap_taken) begin
+                case (ex_csr_addr)
+                    CSR_LP0_START: lp0_start <= ex_csr_wdata;
+                    CSR_LP0_END:   lp0_end   <= ex_csr_wdata;
+                    CSR_LP0_CNT:   lp0_cnt   <= ex_csr_wdata;
+                    CSR_LP1_START: lp1_start <= ex_csr_wdata;
+                    CSR_LP1_END:   lp1_end   <= ex_csr_wdata;
+                    CSR_LP1_CNT:   lp1_cnt   <= ex_csr_wdata;
+                    default: ;
+                endcase
             end
 
             // Accumulate sticky fflags & 64-bit DSP accumulator on response

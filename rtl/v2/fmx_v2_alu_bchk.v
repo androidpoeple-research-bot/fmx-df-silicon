@@ -1,3 +1,4 @@
+`timescale 1ns/1ps
 // FMX-DF CPU Family v2 — RV32I + Zba/Zbb/Zbs ALU + 33-bit Carry-Safe Bounds Checker
 // Strict Verilog-2005 (zero SystemVerilog constructs)
 module fmx_v2_alu_bchk (

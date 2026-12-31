@@ -1,3 +1,4 @@
+`timescale 1ns/1ps
 // FMX-DF CPU Family v2 — M-Extension + custom-1 DSP + Real IEEE-754 binary32 FPU
 // Strict Verilog-2005 (zero SystemVerilog constructs)
 module fmx_v2_dsp_fpu (

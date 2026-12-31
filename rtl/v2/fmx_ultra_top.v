@@ -677,6 +677,11 @@ module fmx_ultra_top #(
                                 al_s1_valid = 1'b1;
                                 al_s1_inst  = if2_line64[47:16];
                                 al_s1_is32b = 1'b1;
+                                if (if2_is32b[3]) begin
+                                    al_next_straddle_valid = 1'b1;
+                                    al_next_straddle_half  = if2_line64[63:48];
+                                    al_next_straddle_pc    = if2_pc + 32'd6;
+                                end
                             end else begin
                                 al_s1_valid = 1'b1;
                                 al_s1_inst  = {16'd0, if2_line64[31:16]};
@@ -1611,9 +1616,13 @@ module fmx_ultra_top #(
                 id_s1_inst_raw    <= al_s1_inst;
                 id_s1_is32b       <= al_s1_is32b;
 
-                straddle_valid <= al_next_straddle_valid;
-                straddle_half  <= al_next_straddle_half;
-                straddle_pc    <= al_next_straddle_pc;
+                if (if1_ic_hit) begin
+                    straddle_valid <= 1'b0;
+                end else if (al_next_straddle_valid) begin
+                    straddle_valid <= 1'b1;
+                    straddle_half  <= al_next_straddle_half;
+                    straddle_pc    <= al_next_straddle_pc;
+                end
             end
 
             // -----------------------------------------------------------------
@@ -1636,9 +1645,9 @@ module fmx_ultra_top #(
                     if2_is32b          <= if1_predec_is32b;
                     if2_pred_taken     <= if1_pred_taken;
                     if2_pred_target    <= if1_pred_target;
-                    if2_straddle_valid <= straddle_valid;
-                    if2_straddle_half  <= straddle_half;
-                    if2_straddle_pc    <= straddle_pc;
+                    if2_straddle_valid <= al_next_straddle_valid ? 1'b1 : straddle_valid;
+                    if2_straddle_half  <= al_next_straddle_valid ? al_next_straddle_half : straddle_half;
+                    if2_straddle_pc    <= al_next_straddle_valid ? al_next_straddle_pc   : straddle_pc;
                     pc_q               <= if1_pred_taken ? if1_pred_target : ({pc_q[31:3], 3'b000} + 32'd8);
                 end else begin
                     if2_valid <= 1'b0;

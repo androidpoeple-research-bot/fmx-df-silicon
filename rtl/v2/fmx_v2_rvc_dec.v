@@ -1,3 +1,4 @@
+`timescale 1ns/1ps
 // FMX-DF CPU Family v2 — RV32C 16-bit to 32-bit Expander
 // Strict Verilog-2005 (zero SystemVerilog constructs)
 module fmx_v2_rvc_dec (

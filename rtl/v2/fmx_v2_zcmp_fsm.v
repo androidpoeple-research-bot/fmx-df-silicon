@@ -1,3 +1,4 @@
+`timescale 1ns/1ps
 // FMX-DF CPU Family v2 — Slot-0 Serialized Zcmp (cm.push / cm.pop / cm.popret / cm.popretz) FSM
 // Strict Verilog-2005 (zero SystemVerilog constructs)
 module fmx_v2_zcmp_fsm (

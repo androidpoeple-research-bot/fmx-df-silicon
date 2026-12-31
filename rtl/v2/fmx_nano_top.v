@@ -232,11 +232,11 @@ module fmx_nano_top #(
 
     wire wb_mem_wait = wb_valid && wb_is_mem && !(wb_dmem_sent && dmem_rvalid) && !(dmem_req_valid && dmem_req_ready && dmem_rvalid);
     wire wb_mem_err  = wb_valid && wb_is_mem && (wb_dmem_sent || (dmem_req_valid && dmem_req_ready)) && dmem_rvalid && dmem_err;
-    wire wb_irq_fire = wb_valid && !wb_mem_wait && !wb_trap_req && !wb_is_mret && !eprev_stall && irq_ext && mie_out;
+    wire wb_irq_fire = wb_valid && !wb_mem_wait && !wb_trap_req && !wb_is_mret && !wb_is_eprev && irq_ext && mie_out;
 
     // Zero combinational loop with eprev_req: only depends on memory pipeline state
     assign in_flight_mem_sig = ext_in_flight_mem || (wb_valid && wb_is_mem && !dmem_rvalid);
-    assign eprev_req_commit  = wb_valid && wb_is_eprev && !wb_trap_req && !wb_irq_fire;
+    assign eprev_req_commit  = wb_valid && wb_is_eprev && !wb_trap_req;
 
     wire wb_stall = (wb_valid && wb_is_mem && wb_mem_wait) ||
                     (wb_valid && wb_is_eprev && eprev_stall);
