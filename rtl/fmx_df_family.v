@@ -150,8 +150,12 @@ module fmx_df_family #(
     reg        mul_s1_v, mul_s2_v, mul_s3_v;
     reg        mul_s1_mac, mul_s2_mac;
     reg [4:0]  mul_s1_rd, mul_s2_rd, mul_s3_rd;
-    reg [31:0] mul_p0, mul_p1, mul_p2, mul_p3, mul_s1_acc;
-    reg [31:0] mul_sum_lo, mul_sum_hi, mul_s2_acc;
+    reg [31:0] mul_p0, mul_s1_acc;
+    reg [23:0] mul_p1;
+    reg [15:0] mul_p2;
+    reg [7:0]  mul_p3;
+    reg [31:0] mul_sum_lo, mul_s2_acc;
+    reg [15:0] mul_sum_hi;
     reg [31:0] mul_s3_res;
 
     // 32-Cycle Non-Blocking Radix-2 DIV
@@ -189,17 +193,21 @@ module fmx_df_family #(
     wire [24:0] fa_res_mant = (fa_sa == fa_sb) ? ({1'b0, fa_mbig} + {1'b0, fa_maln})
                                                : ({1'b0, fa_mbig} - {1'b0, fa_maln});
 
+    wire [7:0] fpu_exp_p1    = fpu_s2_exp[7:0] + 8'd1;
+    wire [7:0] fpu_exp_m1    = fpu_s2_exp[7:0] - 8'd1;
+    wire       fpu_prod_zero = ~(|fpu_s2_prod);
+    wire       fpu_mant_zero = ~(|fpu_s2_mant_sum);
     reg [31:0] fpu_norm_out;
     always @(*) begin
         if (fpu_s2_ismul) begin
-            if (fpu_s2_prod == 48'd0) fpu_norm_out = 32'd0;
-            else if (fpu_s2_prod[47]) fpu_norm_out = {fpu_s2_sign, fpu_s2_exp[7:0] + 8'd1, fpu_s2_prod[46:24]};
-            else                      fpu_norm_out = {fpu_s2_sign, fpu_s2_exp[7:0],        fpu_s2_prod[45:23]};
+            if (fpu_prod_zero)        fpu_norm_out = 32'd0;
+            else if (fpu_s2_prod[47]) fpu_norm_out = {fpu_s2_sign, fpu_exp_p1,      fpu_s2_prod[46:24]};
+            else                      fpu_norm_out = {fpu_s2_sign, fpu_s2_exp[7:0], fpu_s2_prod[45:23]};
         end else begin
-            if (fpu_s2_mant_sum == 25'd0) fpu_norm_out = 32'd0;
-            else if (fpu_s2_mant_sum[24]) fpu_norm_out = {fpu_s2_sign, fpu_s2_exp[7:0] + 8'd1, fpu_s2_mant_sum[23:1]};
-            else if (fpu_s2_mant_sum[23]) fpu_norm_out = {fpu_s2_sign, fpu_s2_exp[7:0],        fpu_s2_mant_sum[22:0]};
-            else                          fpu_norm_out = {fpu_s2_sign, fpu_s2_exp[7:0] - 8'd1, fpu_s2_mant_sum[21:0], 1'b0};
+            if (fpu_mant_zero)            fpu_norm_out = 32'd0;
+            else if (fpu_s2_mant_sum[24]) fpu_norm_out = {fpu_s2_sign, fpu_exp_p1,      fpu_s2_mant_sum[23:1]};
+            else if (fpu_s2_mant_sum[23]) fpu_norm_out = {fpu_s2_sign, fpu_s2_exp[7:0], fpu_s2_mant_sum[22:0]};
+            else                          fpu_norm_out = {fpu_s2_sign, fpu_exp_m1,      fpu_s2_mant_sum[21:0], 1'b0};
         end
     end
 
@@ -510,19 +518,36 @@ module fmx_df_family #(
         endcase
     end
 
-    function [31:0] fwd_val;
+    // Registered/slow bypass pre-mux (Level 1: resolved in parallel with Stage-3 alu32)
+    function [31:0] reg_fwd_val;
         input [4:0]  r;
         input [31:0] rf_v;
         begin
-            if      (s3_w1 && s3_rd1 == r)                                    fwd_val = ex_res1;
-            else if (s3_w0 && s3_rd0 == r)                                    fwd_val = ex_res0;
-            else if (s4_w1 && s4_rd1 == r)                                    fwd_val = s4_res1;
-            else if (s4_w0 && s4_rd0 == r)                                    fwd_val = s4_res0;
-            else if ((ENABLE_DSP_FPU != 0) && mul_s3_v && mul_s3_rd == r)     fwd_val = mul_s3_res;
-            else if ((ENABLE_DSP_FPU != 0) && fpu_s3_v && fpu_s3_rd == r)     fwd_val = fpu_s3_res;
-            else if ((ENABLE_DSP_FPU != 0) && div_done_v && div_done_rd == r) fwd_val = div_done_res;
-            else if (ld_core_resp && bus_resp_rd == r)                        fwd_val = burst_sel_word;
-            else                                                              fwd_val = rf_v;
+            if      (s4_w1 && (s4_rd1 == r))                                    reg_fwd_val = s4_res1;
+            else if (s4_w0 && (s4_rd0 == r))                                    reg_fwd_val = s4_res0;
+            else if ((ENABLE_DSP_FPU != 0) && mul_s3_v && (mul_s3_rd == r))     reg_fwd_val = mul_s3_res;
+            else if ((ENABLE_DSP_FPU != 0) && fpu_s3_v && (fpu_s3_rd == r))     reg_fwd_val = fpu_s3_res;
+            else if ((ENABLE_DSP_FPU != 0) && div_done_v && (div_done_rd == r)) reg_fwd_val = div_done_res;
+            else if (ld_core_resp && (bus_resp_rd == r))                        reg_fwd_val = burst_sel_word;
+            else                                                                reg_fwd_val = rf_v;
+        end
+    endfunction
+
+    // 2-level balanced bypass root (Level 2: late-arriving ex_res0/ex_res1 muxed at root)
+    // Priority preserved bit-for-bit: s3_w1 > s3_w0 > reg_fwd_val
+    function [31:0] fwd_val;
+        input [4:0]  r;
+        input [31:0] rf_v;
+        reg        hit_s3_1;
+        reg        hit_s3_0;
+        reg [31:0] alu_fwd;
+        reg [31:0] slow_v;
+        begin
+            hit_s3_1 = s3_w1 && (s3_rd1 == r);
+            hit_s3_0 = s3_w0 && (s3_rd0 == r);
+            slow_v   = reg_fwd_val(r, rf_v);
+            alu_fwd  = hit_s3_1 ? ex_res1 : ex_res0;
+            fwd_val  = (hit_s3_1 || hit_s3_0) ? alu_fwd : slow_v;
         end
     endfunction
 
@@ -744,73 +769,22 @@ module fmx_df_family #(
 
             s4_v1 <= s3_v1; s4_w1_r <= s3_w1_r; s4_op1 <= s3_op1; s4_rd1 <= s3_rd1; s4_res1 <= ex_res1;
 
-            // Optional Pro/Ultra: Balanced 4-Cyc MUL/MAC + 4-Cyc FP32 FPU + 32-Cyc DIV
+            // Optional Pro/Ultra: DSP/FPU/DIV valid & control flags only (pure data registers in unreset block below)
             if (ENABLE_DSP_FPU != 0) begin
-                // MUL/MAC Stage 1: 8-bit x 32-bit tiny partial products
                 mul_s1_v <= s3_is_mul0;
-                if (s3_is_mul0) begin
-                    mul_s1_mac <= s3_is_mac0; mul_s1_rd <= s3_rd0; mul_s1_acc <= s3_acc0;
-                    mul_p0 <= s3_a0 * s3_b0[7:0];
-                    mul_p1 <= (s3_a0[23:0] * s3_b0[15:8])  << 8;
-                    mul_p2 <= (s3_a0[15:0] * s3_b0[23:16]) << 16;
-                    mul_p3 <= (s3_a0[7:0]  * s3_b0[31:24]) << 24;
-                end
-                // MUL/MAC Stage 2: pairwise sum
                 mul_s2_v <= mul_s1_v;
-                if (mul_s1_v) begin
-                    mul_s2_mac <= mul_s1_mac; mul_s2_rd <= mul_s1_rd; mul_s2_acc <= mul_s1_acc;
-                    mul_sum_lo <= mul_p0 + mul_p1;
-                    mul_sum_hi <= mul_p2 + mul_p3;
-                end
-                // MUL/MAC Stage 3: final sum + MAC
                 mul_s3_v <= mul_s2_v;
-                if (mul_s2_v) begin
-                    mul_s3_rd  <= mul_s2_rd;
-                    mul_s3_res <= (mul_sum_lo + mul_sum_hi) + (mul_s2_mac ? mul_s2_acc : 32'd0);
-                end
 
-                // FP32 FPU Stage 1: 24x8 tiny partial products OR align+add
                 fpu_s1_v <= s3_is_fpu0;
-                if (s3_is_fpu0) begin
-                    fpu_s1_rd <= s3_rd0; fpu_s1_ismul <= s3_is_fmul0;
-                    if (s3_is_fmul0) begin
-                        fpu_s1_sign <= fa_sa ^ fa_sb;
-                        fpu_s1_exp  <= {1'b0, fa_ea} + {1'b0, fa_eb} - 9'd127;
-                        fpu_s1_p0   <= fa_ma * fa_mb[7:0];
-                        fpu_s1_p1   <= fa_ma * fa_mb[15:8];
-                        fpu_s1_p2   <= fa_ma * fa_mb[23:16];
-                    end else begin
-                        fpu_s1_sign <= fa_res_sign; fpu_s1_exp <= {1'b0, fa_emax}; fpu_s1_mant_sum <= fa_res_mant;
-                    end
-                end
-                // FP32 Stage 2: sum partial products
                 fpu_s2_v <= fpu_s1_v;
-                if (fpu_s1_v) begin
-                    fpu_s2_rd <= fpu_s1_rd; fpu_s2_ismul <= fpu_s1_ismul;
-                    fpu_s2_sign <= fpu_s1_sign; fpu_s2_exp <= fpu_s1_exp;
-                    fpu_s2_mant_sum <= fpu_s1_mant_sum;
-                    fpu_s2_prod <= {16'd0, fpu_s1_p0} + {8'd0, fpu_s1_p1, 8'd0} + {fpu_s1_p2, 16'd0};
-                end
-                // FP32 Stage 3: normalize
                 fpu_s3_v <= fpu_s2_v;
-                if (fpu_s2_v) begin fpu_s3_rd <= fpu_s2_rd; fpu_s3_res <= fpu_norm_out; end
 
-                // 32-Cyc Non-Blocking DIV
+                // 32-Cyc Non-Blocking DIV control
                 if (s3_is_div0 && !div_busy) begin
-                    div_busy <= 1'b1; div_rd <= s3_rd0; div_cnt <= 6'd32;
-                    div_dividend <= s3_a0; div_divisor <= (s3_b0 == 32'd0) ? 32'd1 : s3_b0;
-                    div_rem <= 32'd0; div_quot <= 32'd0;
+                    div_busy <= 1'b1; div_cnt <= 6'd32;
                 end else if (div_busy) begin
-                    next_rem_shift = {div_rem[30:0], div_dividend[31]};
-                    div_dividend   <= {div_dividend[30:0], 1'b0};
-                    if (next_rem_shift >= div_divisor) begin
-                        div_rem <= next_rem_shift - div_divisor; div_quot <= {div_quot[30:0], 1'b1};
-                    end else begin
-                        div_rem <= next_rem_shift; div_quot <= {div_quot[30:0], 1'b0};
-                    end
                     if (div_cnt == 6'd1) begin
-                        div_busy <= 1'b0; div_done_v <= 1'b1; div_done_rd <= div_rd;
-                        div_done_res <= (next_rem_shift >= div_divisor) ? {div_quot[30:0], 1'b1} : {div_quot[30:0], 1'b0};
+                        div_busy <= 1'b0; div_done_v <= 1'b1;
                     end else div_cnt <= div_cnt - 6'd1;
                 end
             end
@@ -938,6 +912,72 @@ module fmx_df_family #(
                 l1_data[{fill_way_d, 4'd10}]   <= bus_resp_w10; l1_data[{fill_way_d, 4'd11}] <= bus_resp_w11;
                 l1_data[{fill_way_d, 4'd12}]   <= bus_resp_w12; l1_data[{fill_way_d, 4'd13}] <= bus_resp_w13;
                 l1_data[{fill_way_d, 4'd14}]   <= bus_resp_w14; l1_data[{fill_way_d, 4'd15}] <= bus_resp_w15;
+            end
+
+            // Optional Pro/Ultra: Balanced 4-Cyc MUL/MAC + 4-Cyc FP32 FPU + 32-Cyc DIV pure data registers
+            // (unreset DFF_X1 cells; every stage strictly qualified by its async-reset valid/busy flag above)
+            if (ENABLE_DSP_FPU != 0) begin
+                // MUL/MAC Stage 1: bit-sliced 8-bit partial products (no always-zero low bytes, -48 FFs)
+                if (s3_is_mul0) begin
+                    mul_s1_mac <= s3_is_mac0; mul_s1_rd <= s3_rd0; mul_s1_acc <= s3_acc0;
+                    mul_p0 <= s3_a0 * s3_b0[7:0];
+                    mul_p1 <= s3_a0[23:0] * s3_b0[15:8];
+                    mul_p2 <= s3_a0[15:0] * s3_b0[23:16];
+                    mul_p3 <= s3_a0[7:0]  * s3_b0[31:24];
+                end
+                // MUL/MAC Stage 2: non-overlapping low-byte pass-through (24b + 8b adders, -16 FFs)
+                if (mul_s1_v) begin
+                    mul_s2_mac <= mul_s1_mac; mul_s2_rd <= mul_s1_rd; mul_s2_acc <= mul_s1_acc;
+                    mul_sum_lo <= {mul_p0[31:8] + mul_p1, mul_p0[7:0]};
+                    mul_sum_hi <= {mul_p2[15:8] + mul_p3, mul_p2[7:0]};
+                end
+                // MUL/MAC Stage 3: balanced 3-operand sum (CSA-friendly) + MAC
+                if (mul_s2_v) begin
+                    mul_s3_rd  <= mul_s2_rd;
+                    mul_s3_res <= mul_sum_lo + {mul_sum_hi, 16'd0} + (mul_s2_mac ? mul_s2_acc : 32'd0);
+                end
+
+                // FP32 FPU Stage 1: 24x8 tiny partial products OR align+add
+                if (s3_is_fpu0) begin
+                    fpu_s1_rd <= s3_rd0; fpu_s1_ismul <= s3_is_fmul0;
+                    if (s3_is_fmul0) begin
+                        fpu_s1_sign <= fa_sa ^ fa_sb;
+                        fpu_s1_exp  <= {1'b0, fa_ea} + {1'b0, fa_eb} - 9'd127;
+                        fpu_s1_p0   <= fa_ma * fa_mb[7:0];
+                        fpu_s1_p1   <= fa_ma * fa_mb[15:8];
+                        fpu_s1_p2   <= fa_ma * fa_mb[23:16];
+                    end else begin
+                        fpu_s1_sign <= fa_res_sign; fpu_s1_exp <= {1'b0, fa_emax}; fpu_s1_mant_sum <= fa_res_mant;
+                    end
+                end
+                // FP32 Stage 2: direct fpu_s1_p0[7:0] pass-through shrinks partial-product adder 48b -> 40b
+                if (fpu_s1_v) begin
+                    fpu_s2_rd <= fpu_s1_rd; fpu_s2_ismul <= fpu_s1_ismul;
+                    fpu_s2_sign <= fpu_s1_sign; fpu_s2_exp <= fpu_s1_exp;
+                    fpu_s2_mant_sum <= fpu_s1_mant_sum;
+                    fpu_s2_prod <= {{16'd0, fpu_s1_p0[31:8]} + {8'd0, fpu_s1_p1} + {fpu_s1_p2, 8'd0}, fpu_s1_p0[7:0]};
+                end
+                // FP32 Stage 3: normalize
+                if (fpu_s2_v) begin fpu_s3_rd <= fpu_s2_rd; fpu_s3_res <= fpu_norm_out; end
+
+                // 32-Cyc Non-Blocking DIV payload registers
+                if (s3_is_div0 && !div_busy) begin
+                    div_rd <= s3_rd0;
+                    div_dividend <= s3_a0; div_divisor <= (s3_b0 == 32'd0) ? 32'd1 : s3_b0;
+                    div_rem <= 32'd0; div_quot <= 32'd0;
+                end else if (div_busy) begin
+                    next_rem_shift = {div_rem[30:0], div_dividend[31]};
+                    div_dividend   <= {div_dividend[30:0], 1'b0};
+                    if (next_rem_shift >= div_divisor) begin
+                        div_rem <= next_rem_shift - div_divisor; div_quot <= {div_quot[30:0], 1'b1};
+                    end else begin
+                        div_rem <= next_rem_shift; div_quot <= {div_quot[30:0], 1'b0};
+                    end
+                    if (div_cnt == 6'd1) begin
+                        div_done_rd <= div_rd;
+                        div_done_res <= (next_rem_shift >= div_divisor) ? {div_quot[30:0], 1'b1} : {div_quot[30:0], 1'b0};
+                    end
+                end
             end
         end
     end
