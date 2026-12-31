@@ -4,12 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    paths:
-      - "rtl/**"
-      - "tb/**"
-      - "formal/**"
-      - "scripts/**"
-      - ".github/workflows/**"
+    branches: [main]
   workflow_dispatch:
     inputs:
       run_synth:
@@ -44,7 +39,7 @@ jobs:
           /tmp/actionlint -color
 
       - name: Run Python script syntax checks
-        run: python3 -m py_compile scripts/*.py
+        run: python3 -m py_compile scripts/*.py tools/*.py
 
       - name: Run Verilator, Verible & Yosys static signoff on all 3 tiers
         run: |
@@ -347,3 +342,36 @@ jobs:
           name: synth-${{ matrix.top }}
           path: out/
           retention-days: 14
+  ci-gate:
+    name: CI Gate
+    needs: [static-checks, formal, sim, synth]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify all required EDA jobs succeeded
+        env:
+          RES_STATIC: ${{ needs.static-checks.result }}
+          RES_FORMAL: ${{ needs.formal.result }}
+          RES_SIM: ${{ needs.sim.result }}
+          RES_SYNTH: ${{ needs.synth.result }}
+        run: |
+          set -euo pipefail
+          echo "static-checks=${RES_STATIC} formal=${RES_FORMAL} sim=${RES_SIM} synth=${RES_SYNTH}"
+          if [ "${RES_STATIC}" != "success" ]; then
+            echo "::error::static-checks failed (${RES_STATIC})"
+            exit 1
+          fi
+          if [ "${RES_SIM}" != "success" ]; then
+            echo "::error::sim failed (${RES_SIM})"
+            exit 1
+          fi
+          if [ "${RES_FORMAL}" != "success" ] && [ "${RES_FORMAL}" != "skipped" ]; then
+            echo "::error::formal failed (${RES_FORMAL})"
+            exit 1
+          fi
+          if [ "${RES_SYNTH}" != "success" ] && [ "${RES_SYNTH}" != "skipped" ]; then
+            echo "::error::synth failed (${RES_SYNTH})"
+            exit 1
+          fi
+          echo "CI Gate passed."
