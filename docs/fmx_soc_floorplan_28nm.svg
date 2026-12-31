@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1282" height="800" viewBox="0 0 1282 800">
+<style>
+  text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
+  .title { font-size: 20px; font-weight: 700; fill: #0f172a; }
+  .subtitle { font-size: 12px; fill: #475569; }
+  .island-lbl { font-size: 11px; font-weight: 700; }
+  .macro-title { font-size: 12px; font-weight: 700; fill: #0f172a; }
+  .macro-sub { font-size: 10px; fill: #1e293b; }
+  .macro-metric { font-size: 9.5px; fill: #0f172a; }
+  .axis { font-size: 10px; fill: #475569; }
+  .legend-hdr { font-size: 13px; font-weight: 700; fill: #0f172a; }
+  .legend-txt { font-size: 11px; fill: #1e293b; }
+</style>
+<rect x="0" y="0" width="1282" height="800" fill="#ffffff"/>
+<text x="70" y="38" class="title">FMX Heterogeneous SoC — 28nm Die Floorplan</text>
+<text x="70" y="58" class="subtitle">Die: 2.60 mm x 2.00 mm (5.20 mm&#178;) | Macros: 1.505 mm&#178; / 382.9 mW | 45nm-&gt;28nm scale: 0.42x area, 0.55x dyn. power</text>
+<rect x="70.0" y="90.0" width="832.0" height="640.0" fill="#e2e8f0" stroke="#0f172a" stroke-width="2.5" rx="4"/>
+<text x="486.0" y="117.2" text-anchor="middle" class="axis">I/O Pad Ring (0.14 mm perimeter)</text>
+<rect x="114.8" y="134.8" width="742.4" height="550.4" fill="#f8fafc" stroke="#64748b" stroke-width="1.2"/>
+<rect x="134.0" y="154.0" width="320.0" height="179.2" fill="#dbeafe" stroke="#1d4ed8" stroke-width="1.8" stroke-dasharray="6,3" rx="6"/>
+<text x="144.0" y="172.0" class="island-lbl" fill="#1d4ed8">PD_CPU (CPU DVFS)</text>
+<rect x="479.6" y="154.0" width="358.4" height="179.2" fill="#ede9fe" stroke="#6d28d9" stroke-width="1.8" stroke-dasharray="6,3" rx="6"/>
+<text x="489.6" y="172.0" class="island-lbl" fill="#6d28d9">PD_GPU (GPU DVFS)</text>
+<rect x="134.0" y="352.4" width="473.6" height="140.8" fill="#f1f5f9" stroke="#334155" stroke-width="1.8" stroke-dasharray="6,3" rx="6"/>
+<text x="144.0" y="370.4" class="island-lbl" fill="#334155">System / Shared NoC &amp; L2</text>
+<rect x="633.2" y="352.4" width="204.8" height="140.8" fill="#fef3c7" stroke="#b45309" stroke-width="1.8" stroke-dasharray="6,3" rx="6"/>
+<text x="643.2" y="370.4" class="island-lbl" fill="#b45309">PD_BB (Baseband)</text>
+<rect x="134.0" y="512.4" width="358.4" height="153.6" fill="#dcfce7" stroke="#15803d" stroke-width="1.8" stroke-dasharray="6,3" rx="6"/>
+<text x="144.0" y="530.4" class="island-lbl" fill="#15803d">PD_AON (Always-On)</text>
+<rect x="518.0" y="512.4" width="320.0" height="153.6" fill="#ffe4e6" stroke="#be123c" stroke-width="1.8" stroke-dasharray="6,3" rx="6"/>
+<text x="528.0" y="530.4" class="island-lbl" fill="#be123c">LPDDR4 PHY / Controller</text>
+<rect x="146.8" y="179.6" width="134.4" height="108.8" fill="#60a5fa" fill-opacity="0.72" stroke="#0f172a" stroke-width="1.2" rx="4"/>
+<text x="214.0" y="222.0" text-anchor="middle" class="macro-title">FMX-Ultra</text>
+<text x="214.0" y="238.0" text-anchor="middle" class="macro-sub">Host CPU (16-slot)</text>
+<text x="214.0" y="254.0" text-anchor="middle" class="macro-metric">0.098 mm&#178; | 43.0 mW</text>
+<rect x="294.0" y="179.6" width="96.0" height="108.8" fill="#60a5fa" fill-opacity="0.72" stroke="#0f172a" stroke-width="1.2" rx="4"/>
+<text x="342.0" y="222.0" text-anchor="middle" class="macro-title">FMX-Pro</text>
+<text x="342.0" y="238.0" text-anchor="middle" class="macro-sub">Realtime / DSP</text>
+<text x="342.0" y="254.0" text-anchor="middle" class="macro-metric">0.061 mm&#178; | 12.9 mW</text>
+<rect x="399.6" y="179.6" width="44.8" height="108.8" fill="#60a5fa" fill-opacity="0.72" stroke="#0f172a" stroke-width="1.2" rx="4"/>
+<text x="422.0" y="230.0" text-anchor="middle" class="macro-metric" font-weight="700">CPU L1$</text>
+<text x="422.0" y="244.0" text-anchor="middle" class="macro-metric">0.046mm&#178;</text>
+<rect x="492.4" y="179.6" width="217.6" height="108.8" fill="#a78bfa" fill-opacity="0.72" stroke="#0f172a" stroke-width="1.2" rx="4"/>
+<text x="601.2" y="222.0" text-anchor="middle" class="macro-title">FMX-G Pro</text>
+<text x="601.2" y="238.0" text-anchor="middle" class="macro-sub">2-CU Shader Cluster</text>
+<text x="601.2" y="254.0" text-anchor="middle" class="macro-metric">0.227 mm&#178; | 90.8 mW</text>
+<rect x="722.8" y="179.6" width="102.4" height="108.8" fill="#a78bfa" fill-opacity="0.72" stroke="#0f172a" stroke-width="1.2" rx="4"/>
+<text x="774.0" y="222.0" text-anchor="middle" class="macro-title">GPU SRAM</text>
+<text x="774.0" y="238.0" text-anchor="middle" class="macro-sub">64KB Tile/Tex</text>
+<text x="774.0" y="254.0" text-anchor="middle" class="macro-metric">0.101 mm&#178; | 18.7 mW</text>
+<rect x="146.8" y="378.0" width="281.6" height="96.0" fill="#94a3b8" fill-opacity="0.72" stroke="#0f172a" stroke-width="1.2" rx="4"/>
+<text x="287.6" y="414.0" text-anchor="middle" class="macro-title">Shared L2 + SRAM</text>
+<text x="287.6" y="430.0" text-anchor="middle" class="macro-sub">256KB + 16KB SPAD</text>
+<text x="287.6" y="446.0" text-anchor="middle" class="macro-metric">0.260 mm&#178; | 37.4 mW</text>
+<rect x="441.2" y="378.0" width="153.6" height="96.0" fill="#94a3b8" fill-opacity="0.72" stroke="#0f172a" stroke-width="1.2" rx="4"/>
+<text x="518.0" y="414.0" text-anchor="middle" class="macro-title">4x4 NoC Xbar</text>
+<text x="518.0" y="430.0" text-anchor="middle" class="macro-sub">RR Arb + Firewall</text>
+<text x="518.0" y="446.0" text-anchor="middle" class="macro-metric">0.076 mm&#178; | 17.6 mW</text>
+<rect x="646.0" y="378.0" width="179.2" height="96.0" fill="#fbbf24" fill-opacity="0.72" stroke="#0f172a" stroke-width="1.2" rx="4"/>
+<text x="735.6" y="414.0" text-anchor="middle" class="macro-title">FMX-BB Modem</text>
+<text x="735.6" y="430.0" text-anchor="middle" class="macro-sub">OFDM + FEC DSP</text>
+<text x="735.6" y="446.0" text-anchor="middle" class="macro-metric">0.164 mm&#178; | 50.6 mW</text>
+<rect x="146.8" y="538.0" width="83.2" height="108.8" fill="#4ade80" fill-opacity="0.72" stroke="#0f172a" stroke-width="1.2" rx="4"/>
+<text x="188.4" y="588.4" text-anchor="middle" class="macro-metric" font-weight="700">FMX-Nano</text>
+<text x="188.4" y="602.4" text-anchor="middle" class="macro-metric">0.040mm&#178;</text>
+<rect x="242.8" y="538.0" width="115.2" height="108.8" fill="#4ade80" fill-opacity="0.72" stroke="#0f172a" stroke-width="1.2" rx="4"/>
+<text x="300.4" y="580.4" text-anchor="middle" class="macro-title">AON PMU/PLL</text>
+<text x="300.4" y="596.4" text-anchor="middle" class="macro-sub">DVFS + 32kHz/GHz</text>
+<text x="300.4" y="612.4" text-anchor="middle" class="macro-metric">0.092 mm&#178; | 7.7 mW</text>
+<rect x="370.8" y="538.0" width="108.8" height="108.8" fill="#4ade80" fill-opacity="0.72" stroke="#0f172a" stroke-width="1.2" rx="4"/>
+<text x="425.2" y="580.4" text-anchor="middle" class="macro-title">Sys Periph</text>
+<text x="425.2" y="596.4" text-anchor="middle" class="macro-sub">UART/Tmr/JTAG/ROM</text>
+<text x="425.2" y="612.4" text-anchor="middle" class="macro-metric">0.055 mm&#178; | 5.2 mW</text>
+<rect x="530.8" y="538.0" width="294.4" height="108.8" fill="#fb7185" fill-opacity="0.72" stroke="#0f172a" stroke-width="1.2" rx="4"/>
+<text x="678.0" y="580.4" text-anchor="middle" class="macro-title">LPDDR4 PHY</text>
+<text x="678.0" y="596.4" text-anchor="middle" class="macro-sub">32-bit + Ctrl</text>
+<text x="678.0" y="612.4" text-anchor="middle" class="macro-metric">0.286 mm&#178; | 79.8 mW</text>
+<line x1="70.0" y1="730.0" x2="70.0" y2="737.0" stroke="#475569" stroke-width="1"/>
+<text x="70.0" y="751.0" text-anchor="middle" class="axis">0.0</text>
+<line x1="230.0" y1="730.0" x2="230.0" y2="737.0" stroke="#475569" stroke-width="1"/>
+<text x="230.0" y="751.0" text-anchor="middle" class="axis">0.5</text>
+<line x1="390.0" y1="730.0" x2="390.0" y2="737.0" stroke="#475569" stroke-width="1"/>
+<text x="390.0" y="751.0" text-anchor="middle" class="axis">1.0</text>
+<line x1="550.0" y1="730.0" x2="550.0" y2="737.0" stroke="#475569" stroke-width="1"/>
+<text x="550.0" y="751.0" text-anchor="middle" class="axis">1.5</text>
+<line x1="710.0" y1="730.0" x2="710.0" y2="737.0" stroke="#475569" stroke-width="1"/>
+<text x="710.0" y="751.0" text-anchor="middle" class="axis">2.0</text>
+<line x1="870.0" y1="730.0" x2="870.0" y2="737.0" stroke="#475569" stroke-width="1"/>
+<text x="870.0" y="751.0" text-anchor="middle" class="axis">2.5</text>
+<text x="486.0" y="770.0" text-anchor="middle" class="axis">Die Width X (mm)</text>
+<line x1="63.0" y1="90.0" x2="70.0" y2="90.0" stroke="#475569" stroke-width="1"/>
+<text x="58.0" y="94.0" text-anchor="end" class="axis">0.0</text>
+<line x1="63.0" y1="250.0" x2="70.0" y2="250.0" stroke="#475569" stroke-width="1"/>
+<text x="58.0" y="254.0" text-anchor="end" class="axis">0.5</text>
+<line x1="63.0" y1="410.0" x2="70.0" y2="410.0" stroke="#475569" stroke-width="1"/>
+<text x="58.0" y="414.0" text-anchor="end" class="axis">1.0</text>
+<line x1="63.0" y1="570.0" x2="70.0" y2="570.0" stroke="#475569" stroke-width="1"/>
+<text x="58.0" y="574.0" text-anchor="end" class="axis">1.5</text>
+<line x1="63.0" y1="730.0" x2="70.0" y2="730.0" stroke="#475569" stroke-width="1"/>
+<text x="58.0" y="734.0" text-anchor="end" class="axis">2.0</text>
+<text x="22" y="410.0" text-anchor="middle" class="axis" transform="rotate(-90 22 410.0)">Die Height Y (mm)</text>
+<rect x="928.0" y="90.0" width="330.0" height="640.0" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2" rx="6"/>
+<text x="944.0" y="118.0" class="legend-hdr">Power Islands Legend</text>
+<rect x="944.0" y="131.0" width="16" height="14" fill="#60a5fa" stroke="#1d4ed8" stroke-width="1.2" rx="2"/>
+<text x="968.0" y="142.0" class="legend-txt">PD_CPU (CPU DVFS)</text>
+<rect x="944.0" y="155.0" width="16" height="14" fill="#a78bfa" stroke="#6d28d9" stroke-width="1.2" rx="2"/>
+<text x="968.0" y="166.0" class="legend-txt">PD_GPU (GPU DVFS)</text>
+<rect x="944.0" y="179.0" width="16" height="14" fill="#fbbf24" stroke="#b45309" stroke-width="1.2" rx="2"/>
+<text x="968.0" y="190.0" class="legend-txt">PD_BB (Baseband)</text>
+<rect x="944.0" y="203.0" width="16" height="14" fill="#4ade80" stroke="#15803d" stroke-width="1.2" rx="2"/>
+<text x="968.0" y="214.0" class="legend-txt">PD_AON (Always-On)</text>
+<rect x="944.0" y="227.0" width="16" height="14" fill="#94a3b8" stroke="#334155" stroke-width="1.2" rx="2"/>
+<text x="968.0" y="238.0" class="legend-txt">System / Shared NoC &amp; L2</text>
+<rect x="944.0" y="251.0" width="16" height="14" fill="#fb7185" stroke="#be123c" stroke-width="1.2" rx="2"/>
+<text x="968.0" y="262.0" class="legend-txt">LPDDR4 PHY / Controller</text>
+<line x1="942.0" y1="300.0" x2="1244.0" y2="300.0" stroke="#cbd5e1" stroke-width="1"/>
+<text x="944.0" y="326.0" class="legend-hdr">Area &amp; Power Summary</text>
+<text x="944.0" y="352.0" class="legend-txt" font-weight="600">Die Outline:</text>
+<text x="944.0" y="368.0" class="legend-txt">2.60 x 2.00 mm (5.20 mm&#178;)</text>
+<text x="944.0" y="392.0" class="legend-txt" font-weight="600">Core Region:</text>
+<text x="944.0" y="408.0" class="legend-txt">2.32 x 1.72 mm</text>
+<text x="944.0" y="432.0" class="legend-txt" font-weight="600">Macro Util. (28nm):</text>
+<text x="944.0" y="448.0" class="legend-txt">37.7% (excl. I/O ring)</text>
+<text x="944.0" y="472.0" class="legend-txt" font-weight="600">Total Macros (45nm):</text>
+<text x="944.0" y="488.0" class="legend-txt">3.584 mm&#178; / 696.1 mW</text>
+<text x="944.0" y="512.0" class="legend-txt" font-weight="600">Total Macros (28nm):</text>
+<text x="944.0" y="528.0" class="legend-txt">1.505 mm&#178; / 382.9 mW</text>
+<line x1="942.0" y1="560.0" x2="1244.0" y2="560.0" stroke="#cbd5e1" stroke-width="1"/>
+<text x="944.0" y="584.0" class="legend-hdr">45nm OpenROAD Baselines</text>
+<text x="944.0" y="606.0" class="axis">fmx_ultra: 0.2330&#8594;0.0979 mm&#178; | 78.2&#8594;43.0 mW</text>
+<text x="944.0" y="626.0" class="axis">fmx_pro: 0.1460&#8594;0.0613 mm&#178; | 23.4&#8594;12.9 mW</text>
+<text x="944.0" y="646.0" class="axis">fmx_nano: 0.0952&#8594;0.0400 mm&#178; | 17.1&#8594;9.4 mW</text>
+<text x="944.0" y="716.0" class="axis">Generated by scripts/gen_soc_floorplan.py</text>
+</svg>
