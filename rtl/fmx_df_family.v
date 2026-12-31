@@ -78,13 +78,27 @@ module fmx_df_family #(
     localparam OP_FMUL  = 4'd11;
     localparam OP_BNE   = 4'd12;
 
+    // Tier-differentiated pipeline depth:
+    //   0 = Nano/Pro (4-stage zero-interlock, balanced 2-level fwd_val with EX bypass)
+    //   1 = Ultra    (5-stage registered EX->WB bypass + pre-decoded wakeup + S1B ST->LD fwd)
+    localparam DEEP_ULTRA_PIPE = (ENABLE_L1_DMA != 0);
+
     // Architectural State
     reg [31:0] rf [0:31];
     reg [31:0] reg_ready;
 
-    reg        slot_valid [0:WIN_SLOTS-1];
-    reg [31:0] slot_inst  [0:WIN_SLOTS-1];
-    reg        slot_pred  [0:WIN_SLOTS-1];
+    reg        slot_valid     [0:WIN_SLOTS-1];
+    reg [31:0] slot_inst      [0:WIN_SLOTS-1];
+    reg        slot_pred      [0:WIN_SLOTS-1];
+    // Pre-decoded 1-bit per-slot static wakeup flags (registered at fetch-write time)
+    reg        slot_need_rs1  [0:WIN_SLOTS-1];
+    reg        slot_need_rs2  [0:WIN_SLOTS-1];
+    reg        slot_writes_rd [0:WIN_SLOTS-1];
+    reg        slot_is_load   [0:WIN_SLOTS-1];
+    reg        slot_is_div    [0:WIN_SLOTS-1];
+    reg        slot_is_mac    [0:WIN_SLOTS-1];
+    reg        slot_need2_1   [0:WIN_SLOTS-1];
+    reg        slot_is_alu1   [0:WIN_SLOTS-1];
 
     reg        wg_valid [0:3];
     reg [15:0] wg_addr  [0:3];
@@ -215,41 +229,29 @@ module fmx_df_family #(
     wire br_mispred      = br_is_s3 && (br_actual_taken != s3_pred0);
 
     wire bus_can_issue   = !bus_req_valid || bus_req_ready;
-    wire issue_global_ok = !irq_stall && !branch_flush;
+    wire issue_global_ok = !irq_stall;
 
     wire [WIN_SLOTS-1:0] slot_ready;
     genvar g;
     generate
         for (g = 0; g < WIN_SLOTS; g = g + 1) begin : gen_rdy
-            wire [3:0] op_g  = slot_inst[g][31:28];
             wire [4:0] rd_g  = slot_inst[g][27:23];
             wire [4:0] rs1_g = slot_inst[g][22:18];
             wire [4:0] rs2_g = slot_inst[g][17:13];
-            wire need_rs1  = (op_g != OP_NOP);
-            wire need_rs2  = (op_g == OP_ADD) || (op_g == OP_XOR) || (op_g == OP_STORE) ||
-                             (op_g == OP_MUL) || (op_g == OP_MAC) || (op_g == OP_DIV) ||
-                             (op_g == OP_FADD) || (op_g == OP_FMUL) || (op_g == OP_BNE);
-            wire writes_rd = (op_g != OP_NOP) && (op_g != OP_STORE) && (op_g != OP_BNE);
-            wire base_ok   = (op_g != OP_LOAD) || !alu_inflight[rs1_g];
-            wire unit_ok   = (op_g != OP_DIV)  || !div_inflight;
-            wire bus_ok    = (op_g != OP_LOAD) || bus_can_issue;
+            wire base_ok   = !slot_is_load[g] || !alu_inflight[rs1_g];
+            wire unit_ok   = !slot_is_div[g]  || !div_inflight;
+            wire bus_ok    = !slot_is_load[g] || bus_can_issue;
+            // Ultra (5-stage): 1-cycle interlock on s2_inf_mask so fwd_val reads 100% registered sources
+            wire ex_haz    = DEEP_ULTRA_PIPE && (
+                                 (slot_need_rs1[g] && s2_inf_mask[rs1_g]) ||
+                                 (slot_need_rs2[g] && s2_inf_mask[rs2_g]) ||
+                                 (slot_is_mac[g]   && s2_inf_mask[rd_g])
+                             );
             assign slot_ready[g] = slot_valid[g] && issue_global_ok
-                && (!need_rs1 || reg_ready[rs1_g])
-                && (!need_rs2 || reg_ready[rs2_g])
-                && (!writes_rd || reg_ready[rd_g])
-                && base_ok && unit_ok && bus_ok;
-        end
-    endgenerate
-
-    // Pre-decoded per-slot pairing attributes across all WIN_SLOTS
-    wire [WIN_SLOTS-1:0] s_is_alu1, s_need2_1, s_w0;
-    genvar pg;
-    generate
-        for (pg = 0; pg < WIN_SLOTS; pg = pg + 1) begin : gen_pair_pre
-            wire [3:0] op_p = slot_inst[pg][31:28];
-            assign s_w0[pg]      = (op_p != OP_NOP) && (op_p != OP_STORE) && (op_p != OP_BNE);
-            assign s_need2_1[pg] = (op_p == OP_ADD) || (op_p == OP_XOR);
-            assign s_is_alu1[pg] = (op_p == OP_ADD) || (op_p == OP_XOR) || (op_p == OP_ROL) || (op_p == OP_ADDI) || (op_p == OP_NOP);
+                && (!slot_need_rs1[g]  || reg_ready[rs1_g])
+                && (!slot_need_rs2[g]  || reg_ready[rs2_g])
+                && (!slot_writes_rd[g] || reg_ready[rd_g])
+                && base_ok && unit_ok && bus_ok && !ex_haz;
         end
     endgenerate
 
@@ -272,7 +274,7 @@ module fmx_df_family #(
     wire [2:0] t0_id    = t0_q0_en ? t0_q0_id : t0_q1_id;
 
     // Parallel 6-bit mux for primary slot's (w0, rd0) - avoids 32-bit mux on pairing critical path
-    wire       t0_w0    = s_w0[t0_id];
+    wire       t0_w0    = slot_writes_rd[t0_id];
     wire [4:0] t0_rd0   = slot_inst[t0_id][27:23];
 
     wire       iss0_en, iss1_en;
@@ -303,6 +305,7 @@ module fmx_df_family #(
     wire       f0_t_en  = f0_q0_en | f0_q1_en;
     wire [2:0] f0_t_id  = f0_q0_en ? f0_q0_id : f0_q1_id;
 
+    genvar pg;
     generate
         if (WIN_SLOTS == 16) begin : gen_arb_u16
             // Bank-1 (slots 8..15) 3-level parallel binary tree for b1_en / b1_idx
@@ -327,9 +330,9 @@ module fmx_df_family #(
                 wire [4:0] rd1_p   = slot_inst[pg + 8][27:23];
                 wire [4:0] rs1_1_p = slot_inst[pg + 8][22:18];
                 wire [4:0] rs2_1_p = slot_inst[pg + 8][17:13];
-                assign u1_cand[pg] = slot_ready[pg + 8] && s_is_alu1[pg + 8] &&
+                assign u1_cand[pg] = slot_ready[pg + 8] && slot_is_alu1[pg + 8] &&
                                      (!t0_w0 || ((rd1_p != t0_rd0) && (rs1_1_p != t0_rd0) &&
-                                                 (!s_need2_1[pg + 8] || (rs2_1_p != t0_rd0))));
+                                                 (!slot_need2_1[pg + 8] || (rs2_1_p != t0_rd0))));
             end
             wire       u1_p0_en = u1_cand[0] | u1_cand[1];
             wire [2:0] u1_p0_id = u1_cand[0] ? 3'd0 : 3'd1;
@@ -379,9 +382,9 @@ module fmx_df_family #(
                 wire [4:0] rd1_p   = slot_inst[pg][27:23];
                 wire [4:0] rs1_1_p = slot_inst[pg][22:18];
                 wire [4:0] rs2_1_p = slot_inst[pg][17:13];
-                assign t1_cand[pg] = slot_ready[pg] && (pg[2:0] != t0_id) && s_is_alu1[pg] &&
+                assign t1_cand[pg] = slot_ready[pg] && (pg[2:0] != t0_id) && slot_is_alu1[pg] &&
                                      (!t0_w0 || ((rd1_p != t0_rd0) && (rs1_1_p != t0_rd0) &&
-                                                 (!s_need2_1[pg] || (rs2_1_p != t0_rd0))));
+                                                 (!slot_need2_1[pg] || (rs2_1_p != t0_rd0))));
             end
             wire       t1_p0_en = t1_cand[0] | t1_cand[1];
             wire [2:0] t1_p0_id = t1_cand[0] ? 3'd0 : 3'd1;
@@ -454,8 +457,25 @@ module fmx_df_family #(
             end
         end
     end
+    // Stage 1B (Ultra): Registered Store-to-Load Forwarding from S4 store + Write-Gate (newest-first)
+    wire s4_st_v     = s4_v0 && !s4_oob0 && (s4_op0 == OP_STORE);
+    wire wg_draining = wg_valid[0] && bus_st_ready;
+    reg        wg_l1q_fwd_hit;
+    reg [31:0] wg_l1q_fwd_data;
+    always @(*) begin
+        wg_l1q_fwd_hit  = 1'b0;
+        wg_l1q_fwd_data = 32'd0;
+        if (ENABLE_L1_DMA != 0) begin
+            if      (s4_st_v     && (s4_addr0   == l1q_addr)) begin wg_l1q_fwd_hit = 1'b1; wg_l1q_fwd_data = s4_wdata0; end
+            else if (wg_valid[3] && (wg_addr[3] == l1q_addr)) begin wg_l1q_fwd_hit = 1'b1; wg_l1q_fwd_data = wg_data[3]; end
+            else if (wg_valid[2] && (wg_addr[2] == l1q_addr)) begin wg_l1q_fwd_hit = 1'b1; wg_l1q_fwd_data = wg_data[2]; end
+            else if (wg_valid[1] && (wg_addr[1] == l1q_addr)) begin wg_l1q_fwd_hit = 1'b1; wg_l1q_fwd_data = wg_data[1]; end
+            else if (wg_valid[0] && (wg_addr[0] == l1q_addr)) begin wg_l1q_fwd_hit = 1'b1; wg_l1q_fwd_data = wg_data[0]; end
+        end
+    end
+
     wire [31:0] l1_hit_data  = (ENABLE_L1_DMA != 0) ? l1_data[{l1_hit_way, l1q_addr[3:0]}] : 32'd0;
-    wire        l1q_miss_req = (ENABLE_L1_DMA != 0) && l1q_v && !l1q_oob && !l1_hit;
+    wire        l1q_miss_req = (ENABLE_L1_DMA != 0) && l1q_v && !l1q_oob && !wg_l1q_fwd_hit && !l1_hit;
     wire        l1q_stall    = l1q_miss_req && !bus_can_issue;
 
     assign fetch_ready = f0_ok && f1_ok && !trap_oob && issue_global_ok && !br_mispred;
@@ -510,19 +530,51 @@ module fmx_df_family #(
         endcase
     end
 
+    // Balanced 2-level forwarding mux:
+    //   Nano/Pro (DEEP_ULTRA_PIPE == 0): includes combinational EX bypass (ex_res0/ex_res1) for 0-interlock 1.835 IPC.
+    //   Ultra    (DEEP_ULTRA_PIPE != 0): 100% registered bypass sources (s4_res*, mul/fpu/div, load resp, rf).
     function [31:0] fwd_val;
         input [4:0]  r;
         input [31:0] rf_v;
+        reg        hit_ex, hit_s4, hit_long;
+        reg [31:0] val_ex, val_s4, val_long;
         begin
-            if      (s3_w1 && s3_rd1 == r)                                    fwd_val = ex_res1;
-            else if (s3_w0 && s3_rd0 == r)                                    fwd_val = ex_res0;
-            else if (s4_w1 && s4_rd1 == r)                                    fwd_val = s4_res1;
-            else if (s4_w0 && s4_rd0 == r)                                    fwd_val = s4_res0;
-            else if ((ENABLE_DSP_FPU != 0) && mul_s3_v && mul_s3_rd == r)     fwd_val = mul_s3_res;
-            else if ((ENABLE_DSP_FPU != 0) && fpu_s3_v && fpu_s3_rd == r)     fwd_val = fpu_s3_res;
-            else if ((ENABLE_DSP_FPU != 0) && div_done_v && div_done_rd == r) fwd_val = div_done_res;
-            else if (ld_core_resp && bus_resp_rd == r)                        fwd_val = burst_sel_word;
-            else                                                              fwd_val = rf_v;
+            // Level-1 Group A: EX bypass (Nano/Pro only)
+            if (!DEEP_ULTRA_PIPE && s3_w1 && s3_rd1 == r) begin
+                hit_ex = 1'b1; val_ex = ex_res1;
+            end else if (!DEEP_ULTRA_PIPE && s3_w0 && s3_rd0 == r) begin
+                hit_ex = 1'b1; val_ex = ex_res0;
+            end else begin
+                hit_ex = 1'b0; val_ex = 32'd0;
+            end
+
+            // Level-1 Group B: Registered S4 bypass
+            if (s4_w1 && s4_rd1 == r) begin
+                hit_s4 = 1'b1; val_s4 = s4_res1;
+            end else if (s4_w0 && s4_rd0 == r) begin
+                hit_s4 = 1'b1; val_s4 = s4_res0;
+            end else begin
+                hit_s4 = 1'b0; val_s4 = 32'd0;
+            end
+
+            // Level-1 Group C: Long-latency / load response bypass
+            if ((ENABLE_DSP_FPU != 0) && mul_s3_v && mul_s3_rd == r) begin
+                hit_long = 1'b1; val_long = mul_s3_res;
+            end else if ((ENABLE_DSP_FPU != 0) && fpu_s3_v && fpu_s3_rd == r) begin
+                hit_long = 1'b1; val_long = fpu_s3_res;
+            end else if ((ENABLE_DSP_FPU != 0) && div_done_v && div_done_rd == r) begin
+                hit_long = 1'b1; val_long = div_done_res;
+            end else if (ld_core_resp && bus_resp_rd == r) begin
+                hit_long = 1'b1; val_long = burst_sel_word;
+            end else begin
+                hit_long = 1'b0; val_long = 32'd0;
+            end
+
+            // Level-2 balanced merge (priority: EX > S4 > long/load > RF)
+            if      (hit_ex)   fwd_val = val_ex;
+            else if (hit_s4)   fwd_val = val_s4;
+            else if (hit_long) fwd_val = val_long;
+            else               fwd_val = rf_v;
         end
     endfunction
 
@@ -533,7 +585,7 @@ module fmx_df_family #(
     wire       ret_mul     = (ENABLE_DSP_FPU != 0) && mul_s3_v;
     wire       ret_fpu     = (ENABLE_DSP_FPU != 0) && fpu_s3_v;
     wire       ret_div     = (ENABLE_DSP_FPU != 0) && div_done_v;
-    wire       ret_l1_hit  = (ENABLE_L1_DMA != 0) && l1q_v && !l1q_oob && l1_hit;
+    wire       ret_l1_hit  = (ENABLE_L1_DMA != 0) && l1q_v && !l1q_oob && (wg_l1q_fwd_hit || l1_hit);
     wire       ret_ld_resp = ld_core_resp;
     wire [1:0] ret_grp_a   = {1'b0, ret_br}   + {1'b0, ret_s4_0};
     wire [1:0] ret_grp_b   = {1'b0, ret_s4_1} + {1'b0, ret_mul};
@@ -616,11 +668,15 @@ module fmx_df_family #(
                 end
             end
 
-            // STAGE 1B (Ultra): Registered L1 Tag Lookup + Hit Retire / Miss Launch
+            // STAGE 1B (Ultra): Registered Store-to-Load Forward / L1 Tag Lookup + Hit Retire / Miss Launch
             if ((ENABLE_L1_DMA != 0) && l1q_v) begin
                 if (l1q_oob) begin
                     trap_oob <= 1'b1;
                     l1q_v    <= 1'b0;
+                end else if (wg_l1q_fwd_hit) begin
+                    rf[l1q_rd]        <= wg_l1q_fwd_data;
+                    reg_ready[l1q_rd] <= 1'b1;
+                    l1q_v             <= 1'b0;
                 end else if (l1_hit) begin
                     rf[l1q_rd]        <= l1_hit_data;
                     reg_ready[l1q_rd] <= 1'b1;
@@ -816,22 +872,30 @@ module fmx_df_family #(
             end
 
             // STAGE 4: Writeback & Store Write-Commit Gate (control/rf/valid only; data arrays below)
-            if (wg_valid[0] && bus_st_ready) begin
+            // Unified drain+enqueue handles simultaneous wg_draining && s4_st_v with zero bubbles or drops.
+            if (wg_draining) begin
                 bus_st_valid <= 1'b1; bus_st_addr <= wg_addr[0]; bus_st_wdata <= wg_data[0];
+            end
+            if (wg_draining && s4_st_v) begin
+                wg_valid[0] <= 1'b1;
+                wg_valid[1] <= wg_valid[1];
+                wg_valid[2] <= wg_valid[2];
+                wg_valid[3] <= wg_valid[3];
+            end else if (wg_draining) begin
                 wg_valid[0] <= wg_valid[1];
                 wg_valid[1] <= wg_valid[2];
                 wg_valid[2] <= wg_valid[3];
                 wg_valid[3] <= 1'b0;
+            end else if (s4_st_v) begin
+                if (!wg_valid[0])      wg_valid[0] <= 1'b1;
+                else if (!wg_valid[1]) wg_valid[1] <= 1'b1;
+                else if (!wg_valid[2]) wg_valid[2] <= 1'b1;
+                else                   wg_valid[3] <= 1'b1;
             end
 
             if (s4_v0) begin
                 if (s4_oob0) trap_oob <= 1'b1;
-                else if (s4_op0 == OP_STORE) begin
-                    if (!wg_valid[0])      wg_valid[0] <= 1'b1;
-                    else if (!wg_valid[1]) wg_valid[1] <= 1'b1;
-                    else if (!wg_valid[2]) wg_valid[2] <= 1'b1;
-                    else                   wg_valid[3] <= 1'b1;
-                end else if (s4_op0 != OP_NOP) begin
+                else if (s4_op0 != OP_STORE && s4_op0 != OP_NOP) begin
                     rf[s4_rd0] <= s4_res0;
                 end
             end
@@ -859,6 +923,8 @@ module fmx_df_family #(
 
     // Unreset data-storage arrays (no rst_n load -> smaller/faster DFF_X1 cells on ASIC PnR).
     // Every element is strictly qualified by its async-reset valid flag above.
+    wire [3:0] f0_op = fetch_inst0[31:28];
+    wire [3:0] f1_op = fetch_inst1[31:28];
     integer kd;
     reg [1:0] fill_way_d;
     always @(posedge clk) begin
@@ -869,8 +935,8 @@ module fmx_df_family #(
                 dma_rem_words <= dma_words;
             end
 
-            // Prefetch target line (guarded by pf_pending)
-            if ((ENABLE_L1_DMA != 0) && l1q_v && !l1q_oob) begin
+            // Prefetch target line (guarded by pf_pending; suppressed on ST->LD forward)
+            if ((ENABLE_L1_DMA != 0) && l1q_v && !l1q_oob && !wg_l1q_fwd_hit) begin
                 if (l1_hit) begin
                     if (l1q_addr[3:0] >= 4'd8 && l1q_addr[15:4] != pf_last_line)
                         pf_target_line <= l1q_addr[15:4] + 12'd1;
@@ -895,35 +961,72 @@ module fmx_df_family #(
                     end
                 end
 
-                // Dispatch window instruction payloads (guarded by slot_valid)
+                // Dispatch window instruction payloads & pre-decoded wakeup flags (guarded by slot_valid)
                 if (fetch_ready) begin
                     if (fetch_valid0 && f0_ok) begin
-                        slot_inst[f0_idx] <= fetch_inst0;
-                        slot_pred[f0_idx] <= fetch_pred0;
+                        slot_inst[f0_idx]      <= fetch_inst0;
+                        slot_pred[f0_idx]      <= fetch_pred0;
+                        slot_need_rs1[f0_idx]  <= (f0_op != OP_NOP);
+                        slot_need_rs2[f0_idx]  <= (f0_op == OP_ADD) || (f0_op == OP_XOR) || (f0_op == OP_STORE) ||
+                                                  (f0_op == OP_MUL) || (f0_op == OP_MAC) || (f0_op == OP_DIV) ||
+                                                  (f0_op == OP_FADD) || (f0_op == OP_FMUL) || (f0_op == OP_BNE);
+                        slot_writes_rd[f0_idx] <= (f0_op != OP_NOP) && (f0_op != OP_STORE) && (f0_op != OP_BNE);
+                        slot_is_load[f0_idx]   <= (f0_op == OP_LOAD);
+                        slot_is_div[f0_idx]    <= (f0_op == OP_DIV);
+                        slot_is_mac[f0_idx]    <= (f0_op == OP_MAC);
+                        slot_need2_1[f0_idx]   <= (f0_op == OP_ADD) || (f0_op == OP_XOR);
+                        slot_is_alu1[f0_idx]   <= (f0_op == OP_ADD) || (f0_op == OP_XOR) || (f0_op == OP_ROL) ||
+                                                  (f0_op == OP_ADDI) || (f0_op == OP_NOP);
                     end
                     if (fetch_valid1 && f1_ok) begin
-                        slot_inst[f1_idx] <= fetch_inst1;
-                        slot_pred[f1_idx] <= 1'b0;
+                        slot_inst[f1_idx]      <= fetch_inst1;
+                        slot_pred[f1_idx]      <= 1'b0;
+                        slot_need_rs1[f1_idx]  <= (f1_op != OP_NOP);
+                        slot_need_rs2[f1_idx]  <= (f1_op == OP_ADD) || (f1_op == OP_XOR) || (f1_op == OP_STORE) ||
+                                                  (f1_op == OP_MUL) || (f1_op == OP_MAC) || (f1_op == OP_DIV) ||
+                                                  (f1_op == OP_FADD) || (f1_op == OP_FMUL) || (f1_op == OP_BNE);
+                        slot_writes_rd[f1_idx] <= (f1_op != OP_NOP) && (f1_op != OP_STORE) && (f1_op != OP_BNE);
+                        slot_is_load[f1_idx]   <= (f1_op == OP_LOAD);
+                        slot_is_div[f1_idx]    <= (f1_op == OP_DIV);
+                        slot_is_mac[f1_idx]    <= (f1_op == OP_MAC);
+                        slot_need2_1[f1_idx]   <= (f1_op == OP_ADD) || (f1_op == OP_XOR);
+                        slot_is_alu1[f1_idx]   <= (f1_op == OP_ADD) || (f1_op == OP_XOR) || (f1_op == OP_ROL) ||
+                                                  (f1_op == OP_ADDI) || (f1_op == OP_NOP);
                     end
                 end
             end
 
-            // Store Write-Commit Gate payload shift/push (guarded by wg_valid)
-            if (wg_valid[0] && bus_st_ready) begin
+            // Store Write-Commit Gate payload shift/push (guarded by wg_valid; race-free simultaneous drain+enqueue)
+            if (wg_draining && s4_st_v) begin
+                if (!wg_valid[1]) begin
+                    wg_addr[0] <= s4_addr0; wg_data[0] <= s4_wdata0;
+                end else if (!wg_valid[2]) begin
+                    wg_addr[0] <= wg_addr[1]; wg_data[0] <= wg_data[1];
+                    wg_addr[1] <= s4_addr0;   wg_data[1] <= s4_wdata0;
+                end else if (!wg_valid[3]) begin
+                    wg_addr[0] <= wg_addr[1]; wg_data[0] <= wg_data[1];
+                    wg_addr[1] <= wg_addr[2]; wg_data[1] <= wg_data[2];
+                    wg_addr[2] <= s4_addr0;   wg_data[2] <= s4_wdata0;
+                end else begin
+                    wg_addr[0] <= wg_addr[1]; wg_data[0] <= wg_data[1];
+                    wg_addr[1] <= wg_addr[2]; wg_data[1] <= wg_data[2];
+                    wg_addr[2] <= wg_addr[3]; wg_data[2] <= wg_data[3];
+                    wg_addr[3] <= s4_addr0;   wg_data[3] <= s4_wdata0;
+                end
+            end else if (wg_draining) begin
                 wg_addr[0] <= wg_addr[1]; wg_data[0] <= wg_data[1];
                 wg_addr[1] <= wg_addr[2]; wg_data[1] <= wg_data[2];
                 wg_addr[2] <= wg_addr[3]; wg_data[2] <= wg_data[3];
-            end
-            if (s4_v0 && !s4_oob0 && (s4_op0 == OP_STORE)) begin
+            end else if (s4_st_v) begin
                 if (!wg_valid[0])      begin wg_addr[0] <= s4_addr0; wg_data[0] <= s4_wdata0; end
                 else if (!wg_valid[1]) begin wg_addr[1] <= s4_addr0; wg_data[1] <= s4_wdata0; end
                 else if (!wg_valid[2]) begin wg_addr[2] <= s4_addr0; wg_data[2] <= s4_wdata0; end
                 else                   begin wg_addr[3] <= s4_addr0; wg_data[3] <= s4_wdata0; end
-                if (ENABLE_L1_DMA != 0) begin
-                    for (kd = 0; kd < 4; kd = kd + 1)
-                        if (l1_valid[kd] && l1_tag[kd] == s4_addr0[15:4])
-                            l1_data[{kd[1:0], s4_addr0[3:0]}] <= s4_wdata0;
-                end
+            end
+            if (s4_st_v && (ENABLE_L1_DMA != 0)) begin
+                for (kd = 0; kd < 4; kd = kd + 1)
+                    if (l1_valid[kd] && l1_tag[kd] == s4_addr0[15:4])
+                        l1_data[{kd[1:0], s4_addr0[3:0]}] <= s4_wdata0;
             end
 
             // L1 Cache tag & 64B burst line fill (guarded by l1_valid)
