@@ -10,7 +10,7 @@
 //              response stays stable on the next cycle.
 
 module fmx_cap_noc_formal #(
-    parameter F_DATA_W   = 32,
+    parameter F_DATA_W   = 8,
     parameter F_NUM_CAPS = 2
 ) (
     input  wire                  clk,

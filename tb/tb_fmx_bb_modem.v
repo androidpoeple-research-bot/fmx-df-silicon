@@ -1,5 +1,5 @@
 // Self-Checking Verilog-2005 Testbench for FMX-BB v2 Wireless Baseband Accelerator
-// Verilator + Icarus Verilog compatible
+// Dual-simulator (Icarus & Verilator) compatible
 // Tests:
 //   1. VERSION register (0xFB02_0001) & AXI4-Lite handshake (canonical base 0x5008_0000)
 //   2. Q1.15 Complex Radix-2 FFT Butterfly (W = 1+0j, W = 0-1j, W = 0.7071-0.7071j)

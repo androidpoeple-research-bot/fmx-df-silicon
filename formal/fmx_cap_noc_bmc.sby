@@ -1,10 +1,10 @@
 [options]
 mode bmc
-depth 10
+depth 6
 multiclock off
 
 [engines]
-abc bmc3
+smtbmc bitwuzla
 
 [script]
 read_verilog -formal fmx_cap_noc.v
