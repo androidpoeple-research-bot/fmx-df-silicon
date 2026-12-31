@@ -306,6 +306,56 @@ module fmx_nano_top #(
     wire [31:0] ex_alu_res;
     wire        ex_bchk_fault;
 
+    // Dedicated combinational ALU input mux (separate from result consumer to avoid zero-delay vvp delta loop)
+    always @(*) begin
+        ex_alu_op = ALU_ADD;
+        ex_alu_a  = op_rs1;
+        ex_alu_b  = op_rs2;
+        if (id_valid && !id_illegal_c && !id_imem_err) begin
+            case (dec_opcode)
+                OPC_OP_IMM: begin
+                    ex_alu_a = op_rs1;
+                    ex_alu_b = imm_i;
+                    case (dec_f3)
+                        3'b000: ex_alu_op = ALU_ADD;
+                        3'b010: ex_alu_op = ALU_SLT;
+                        3'b011: ex_alu_op = ALU_SLTU;
+                        3'b100: ex_alu_op = ALU_XOR;
+                        3'b110: ex_alu_op = ALU_OR;
+                        3'b111: ex_alu_op = ALU_AND;
+                        3'b001: begin ex_alu_op = ALU_SLL; ex_alu_b = {27'd0, dec_rs2}; end
+                        3'b101: begin ex_alu_op = dec_f7[5] ? ALU_SRA : ALU_SRL; ex_alu_b = {27'd0, dec_rs2}; end
+                        default: ex_alu_op = ALU_ADD;
+                    endcase
+                end
+                OPC_OP: begin
+                    ex_alu_a = op_rs1;
+                    ex_alu_b = op_rs2;
+                    case (dec_f3)
+                        3'b000: ex_alu_op = dec_f7[5] ? ALU_SUB : ALU_ADD;
+                        3'b001: ex_alu_op = ALU_SLL;
+                        3'b010: ex_alu_op = ALU_SLT;
+                        3'b011: ex_alu_op = ALU_SLTU;
+                        3'b100: ex_alu_op = ALU_XOR;
+                        3'b101: ex_alu_op = dec_f7[5] ? ALU_SRA : ALU_SRL;
+                        3'b110: ex_alu_op = ALU_OR;
+                        3'b111: ex_alu_op = ALU_AND;
+                        default: ex_alu_op = ALU_ADD;
+                    endcase
+                end
+                OPC_CUSTOM0: begin
+                    ex_alu_a = op_rs1;
+                    ex_alu_b = op_rs2;
+                    if (dec_f3 == F3_FMX_BCHKR)
+                        ex_alu_op = ALU_FMX_BCHKR;
+                    else
+                        ex_alu_op = ALU_FMX_BCHK;
+                end
+                default: ;
+            endcase
+        end
+    end
+
     fmx_v2_alu_bchk u_alu_bchk (
         .alu_op     (ex_alu_op),
         .op_a       (ex_alu_a),
@@ -350,9 +400,6 @@ module fmx_nano_top #(
                       wb_valid && wb_csr_wr_en;
 
     always @(*) begin
-        ex_alu_op        = ALU_ADD;
-        ex_alu_a         = op_rs1;
-        ex_alu_b         = op_rs2;
         ex_rf_we         = 1'b0;
         ex_rd            = dec_rd;
         ex_wb_val        = 32'd0;
@@ -475,39 +522,31 @@ module fmx_nano_top #(
                     end
                     OPC_OP_IMM: begin
                         ex_rf_we = 1'b1;
-                        ex_alu_a = op_rs1;
-                        ex_alu_b = imm_i;
                         case (dec_f3)
-                            3'b000: ex_alu_op = ALU_ADD;
-                            3'b010: ex_alu_op = ALU_SLT;
-                            3'b011: ex_alu_op = ALU_SLTU;
-                            3'b100: ex_alu_op = ALU_XOR;
-                            3'b110: ex_alu_op = ALU_OR;
-                            3'b111: ex_alu_op = ALU_AND;
+                            3'b000: ;
+                            3'b010: ;
+                            3'b011: ;
+                            3'b100: ;
+                            3'b110: ;
+                            3'b111: ;
                             3'b001: begin
-                                ex_alu_op = ALU_SLL;
-                                ex_alu_b  = {27'd0, dec_rs2};
                             end
                             3'b101: begin
-                                ex_alu_op = dec_f7[5] ? ALU_SRA : ALU_SRL;
-                                ex_alu_b  = {27'd0, dec_rs2};
                             end
                         endcase
                         ex_wb_val = ex_alu_res;
                     end
                     OPC_OP: begin
                         ex_rf_we = 1'b1;
-                        ex_alu_a = op_rs1;
-                        ex_alu_b = op_rs2;
                         case (dec_f3)
-                            3'b000: ex_alu_op = dec_f7[5] ? ALU_SUB : ALU_ADD;
-                            3'b001: ex_alu_op = ALU_SLL;
-                            3'b010: ex_alu_op = ALU_SLT;
-                            3'b011: ex_alu_op = ALU_SLTU;
-                            3'b100: ex_alu_op = ALU_XOR;
-                            3'b101: ex_alu_op = dec_f7[5] ? ALU_SRA : ALU_SRL;
-                            3'b110: ex_alu_op = ALU_OR;
-                            3'b111: ex_alu_op = ALU_AND;
+                            3'b000: ;
+                            3'b001: ;
+                            3'b010: ;
+                            3'b011: ;
+                            3'b100: ;
+                            3'b101: ;
+                            3'b110: ;
+                            3'b111: ;
                         endcase
                         ex_wb_val = ex_alu_res;
                     end
@@ -565,9 +604,6 @@ module fmx_nano_top #(
                     OPC_CUSTOM0: begin
                         case (dec_f3)
                             F3_FMX_BCHK: begin
-                                ex_alu_op = ALU_FMX_BCHK;
-                                ex_alu_a  = op_rs1;
-                                ex_alu_b  = op_rs2;
                                 if (ex_bchk_fault) begin
                                     ex_trap_req   = 1'b1;
                                     ex_trap_cause = CAUSE_FMX_BOUNDS;
@@ -578,9 +614,6 @@ module fmx_nano_top #(
                                 end
                             end
                             F3_FMX_BCHKR: begin
-                                ex_alu_op = ALU_FMX_BCHKR;
-                                ex_alu_a  = op_rs1;
-                                ex_alu_b  = op_rs2;
                                 if (ex_bchk_fault) begin
                                     ex_trap_req   = 1'b1;
                                     ex_trap_cause = CAUSE_FMX_BOUNDS;

@@ -1230,9 +1230,16 @@ module fmx_pro_top #(
                     idex_rs1         <= id_rs1;
                     idex_rs2         <= id_rs2;
                     idex_rd          <= id_rd;
-                    idex_rs1_val     <= (id_opcode == OP_FP) ? fpr[id_rs1] : gpr[id_rs1];
-                    idex_rs2_val     <= (id_opcode == OP_FP || id_opcode == OP_FSW) ? fpr[id_rs2] : gpr[id_rs2];
-                    idex_rd_val      <= gpr[id_rd];
+                    idex_rs1_val     <= (id_opcode == OP_FP) ?
+                                            ((exmem_valid && !trap_taken && exmem_wb_en && exmem_wb_fp && (exmem_rd == id_rs1)) ? (exmem_is_load ? mem_load_data : exmem_res) : fpr[id_rs1]) :
+                                            ((id_rs1 == 5'd0) ? 32'd0 :
+                                             (exmem_valid && !trap_taken && exmem_wb_en && !exmem_wb_fp && (exmem_rd == id_rs1)) ? (exmem_is_load ? mem_load_data : exmem_res) : gpr[id_rs1]);
+                    idex_rs2_val     <= (id_opcode == OP_FP || id_opcode == OP_FSW) ?
+                                            ((exmem_valid && !trap_taken && exmem_wb_en && exmem_wb_fp && (exmem_rd == id_rs2)) ? (exmem_is_load ? mem_load_data : exmem_res) : fpr[id_rs2]) :
+                                            ((id_rs2 == 5'd0) ? 32'd0 :
+                                             (exmem_valid && !trap_taken && exmem_wb_en && !exmem_wb_fp && (exmem_rd == id_rs2)) ? (exmem_is_load ? mem_load_data : exmem_res) : gpr[id_rs2]);
+                    idex_rd_val      <= (id_rd == 5'd0) ? 32'd0 :
+                                            (exmem_valid && !trap_taken && exmem_wb_en && !exmem_wb_fp && (exmem_rd == id_rd)) ? (exmem_is_load ? mem_load_data : exmem_res) : gpr[id_rd];
                     idex_imm         <= dec_imm;
                     idex_funct3      <= id_funct3;
                     idex_opcode      <= id_opcode;

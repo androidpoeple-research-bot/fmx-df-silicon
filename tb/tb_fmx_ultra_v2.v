@@ -398,6 +398,11 @@ module tb_fmx_ultra_v2;
         dut.ic_data[0][127:64]  = {32'h0000_0013, enc_lw(5'd4, 5'd2, 12'd0)};
         dut.ic_data[0][191:128] = {32'h0000_0013, 32'h0000_0013};
         dut.ic_data[0][255:192] = {32'h0000_0013, 32'h0000_0013};
+        for (k = 1; k < 8; k = k + 1) begin
+            dut.ic_valid[k] = 1'b1;
+            dut.ic_tag[k]   = 19'd0;
+            dut.ic_data[k]  = {8{32'h0000_0013}};
+        end
 
         prev_coalesce = mshr_coalesce_cnt;
         bus_rd_before = bus_rd_req_cnt;
