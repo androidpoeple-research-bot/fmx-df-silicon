@@ -153,6 +153,7 @@ module tb_fmx_opi_qspi;
         exp_burst[3] = 32'hDDEE_FF00;
 
         repeat (3) @(posedge clk);
+        @(negedge clk);
         rst_n = 1'b1;
         @(posedge clk);
 
@@ -160,6 +161,7 @@ module tb_fmx_opi_qspi;
         // Test 1: OPI PSRAM 4-beat burst write (single-word beats + latency check)
         // ---------------------------------------------------------------------
         for (i = 0; i < 4; i = i + 1) begin
+            @(negedge clk);
             req_valid     = 1'b1;
             req_we        = 1'b1;
             req_wmask     = 4'hF;
@@ -167,11 +169,13 @@ module tb_fmx_opi_qspi;
             req_addr      = 32'h1000_0000 + (i * 4);
             req_wdata     = exp_burst[i];
             @(posedge clk);
+            @(negedge clk);
             req_valid = 1'b0;
 
             cyc = 0;
             while (!resp_valid && cyc < 16) begin
                 @(posedge clk);
+                #1;
                 cyc = cyc + 1;
             end
             if (!resp_valid || resp_err || !resp_last) begin
@@ -182,23 +186,25 @@ module tb_fmx_opi_qspi;
                 $display("FAIL: OPI write beat %0d latency too short (%0d < %0d)", i, cyc, OPI_LATENCY);
                 errors = errors + 1;
             end
-            @(posedge clk);
         end
 
         // ---------------------------------------------------------------------
         // Test 2: OPI PSRAM 4-beat burst read back & verify data integrity
         // ---------------------------------------------------------------------
+        @(negedge clk);
         req_valid     = 1'b1;
         req_we        = 1'b0;
         req_burst_len = 4'd3; // 4 beats
         req_addr      = 32'h1000_0000;
         @(posedge clk);
+        @(negedge clk);
         req_valid = 1'b0;
 
         i = 0;
         cyc = 0;
         while (i < 4 && cyc < 32) begin
             @(posedge clk);
+            #1;
             cyc = cyc + 1;
             if (resp_valid) begin
                 if (resp_err || resp_rdata !== exp_burst[i]) begin
@@ -216,22 +222,24 @@ module tb_fmx_opi_qspi;
             $display("FAIL: OPI burst read returned only %0d beats", i);
             errors = errors + 1;
         end
-        @(posedge clk);
 
         // ---------------------------------------------------------------------
         // Test 3: QSPI Flash XIP read returns preloaded firmware word
         // ---------------------------------------------------------------------
+        @(negedge clk);
         req_valid     = 1'b1;
         req_we        = 1'b0;
         req_burst_len = 4'd1; // 2 beats
         req_addr      = 32'h0000_0000;
         @(posedge clk);
+        @(negedge clk);
         req_valid = 1'b0;
 
         i = 0;
         cyc = 0;
         while (i < 2 && cyc < 16) begin
             @(posedge clk);
+            #1;
             cyc = cyc + 1;
             if (resp_valid) begin
                 if (resp_err) begin
@@ -249,24 +257,30 @@ module tb_fmx_opi_qspi;
                 i = i + 1;
             end
         end
-        @(posedge clk);
 
         // ---------------------------------------------------------------------
         // Test 4: QSPI Flash XIP Read-Only Protection (write -> resp_err = 1)
         // ---------------------------------------------------------------------
+        @(negedge clk);
         req_valid     = 1'b1;
         req_we        = 1'b1;
         req_burst_len = 4'd0;
         req_addr      = 32'h0000_0000;
         req_wdata     = 32'hBAD0_BEEF;
         @(posedge clk);
-        req_valid = 1'b0;
-
-        cyc = 0;
-        while (!resp_valid && cyc < 8) begin
-            @(posedge clk);
-            cyc = cyc + 1;
+        #1;
+        if (!resp_valid || !resp_err) begin
+            cyc = 0;
+            while (!resp_valid && cyc < 8) begin
+                @(negedge clk);
+                req_valid = 1'b0;
+                @(posedge clk);
+                #1;
+                cyc = cyc + 1;
+            end
         end
+        @(negedge clk);
+        req_valid = 1'b0;
         if (!resp_valid || !resp_err) begin
             $display("FAIL: QSPI write did not assert resp_err (valid=%b err=%b)", resp_valid, resp_err);
             errors = errors + 1;
@@ -275,21 +289,23 @@ module tb_fmx_opi_qspi;
             $display("FAIL: QSPI write corrupted read-only Flash memory!");
             errors = errors + 1;
         end
-        @(posedge clk);
 
         // ---------------------------------------------------------------------
         // Test 5: CMO + DMA Fence Stall / Release Ordering
         // ---------------------------------------------------------------------
+        @(negedge clk);
         cmo_clean_req = 1'b1;
         gpu_dma_busy  = 1'b1;
         bb_dma_busy   = 1'b1;
         fence_req     = 1'b1;
         @(posedge clk);
+        @(negedge clk);
         cmo_clean_req = 1'b0;
 
         saw_done = 1'b0;
         repeat (CMO_LATENCY + 2) begin
             @(posedge clk);
+            #1;
             if (fence_ack) begin
                 $display("FAIL: fence_ack asserted prematurely while DMA busy!");
                 errors = errors + 1;
@@ -308,25 +324,31 @@ module tb_fmx_opi_qspi;
         end
 
         // Release GPU DMA only — BB DMA still active, fence must stay stalled
+        @(negedge clk);
         gpu_dma_busy = 1'b0;
         @(posedge clk);
+        #1;
         if (fence_ack || !fence_stalled) begin
             $display("FAIL: fence released while bb_dma_busy still active!");
             errors = errors + 1;
         end
 
         // Release BB DMA — fence_ack must assert cleanly
+        @(negedge clk);
         bb_dma_busy = 1'b0;
         @(posedge clk);
         @(posedge clk);
+        #1;
         if (!fence_ack || fence_stalled) begin
             $display("FAIL: fence_ack failed to assert after CMO and DMA drained (ack=%b stalled=%b)", fence_ack, fence_stalled);
             errors = errors + 1;
         end
 
         // Drop fence_req and verify clean deassertion
+        @(negedge clk);
         fence_req = 1'b0;
         @(posedge clk);
+        #1;
         if (fence_ack) begin
             $display("FAIL: fence_ack remained asserted after fence_req cleared!");
             errors = errors + 1;
