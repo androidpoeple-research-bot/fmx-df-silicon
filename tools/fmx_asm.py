@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Zero-dependency FMX-DF ISA v1.1 Assembler & Disassembler.
+"""Zero-dependency FMX-DF ISA v2026.12.31-isa1.1 (ISA 1.1.0) Assembler & Disassembler.
+
+Release versioning follows GOV-08 timestamp-first CalVer (`vYYYY.MM.DD-<suffix>`)
+with Layer-2 binary SemVer contract (`ISA 1.1.0`).
 
 Matches the 32-bit instruction encoding implemented in rtl/fmx_df_family.v:
   [31:28] op   (4 bits)  - Opcode (OP_NOP=0 .. OP_BITI=15)
@@ -8,7 +11,7 @@ Matches the 32-bit instruction encoding implemented in rtl/fmx_df_family.v:
   [17:13] rs2  (5 bits)  - Source register 2 (r0..r31)
   [12:0]  imm  (13 bits) - Immediate / shift / sub-op / offset
 
-ISA v1.1 expands the 13 base instructions (100% backward-compatible with v1.0)
+ISA 1.1.0 expands the 13 base instructions (100% backward-compatible with v1.0)
 with 23 new orthogonal instructions (36 total):
   - OP_ALU_EXT (13): SUB, AND, OR, SLL, SRL, SRA, SLT, SLTU, ROR,
                      CZERO.EQZ, CZERO.NEZ, MINU, MAXU (sub-op in imm[3:0])
@@ -26,6 +29,9 @@ import argparse
 import re
 import sys
 from typing import Dict, List, Optional, Tuple
+
+ISA_RELEASE_VERSION = "v2026.12.31-isa1.1"
+ISA_BINARY_SEMVER = "1.1.0"
 
 # Primary 4-bit opcodes (matches rtl/fmx_df_family.v localparams)
 OP_NOP = 0
@@ -510,16 +516,24 @@ def run_self_test() -> int:
             assert assemble(disassemble_word(w))[0] == w
 
     print(
-        f"SELF-TEST PASSED: {len(ALL_MNEMONICS)} ISA v1.1 instructions, "
+        f"SELF-TEST PASSED [{ISA_RELEASE_VERSION} / ISA {ISA_BINARY_SEMVER}]: "
+        f"{len(ALL_MNEMONICS)} instructions, "
         f"{len(vectors)} bit-exact RTL vectors + aliases + labels + r0..r31 sweep OK"
     )
     return 0
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="FMX-DF ISA v1.1 Assembler / Disassembler")
+    parser = argparse.ArgumentParser(
+        description=f"FMX-DF ISA {ISA_RELEASE_VERSION} (ISA {ISA_BINARY_SEMVER}) Assembler / Disassembler"
+    )
     parser.add_argument("input", nargs="?", help="Input .s (assemble) or .hex (--disasm) file")
     parser.add_argument("-o", "--output", help="Output file path (default: stdout)")
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"fmx_asm {ISA_RELEASE_VERSION} (ISA {ISA_BINARY_SEMVER})",
+    )
     parser.add_argument("--disasm", action="store_true", help="Disassemble a .hex file to .s")
     parser.add_argument("--self-test", action="store_true", help="Run built-in RTL encoding self-test")
     args = parser.parse_args(argv)
