@@ -4,7 +4,7 @@ depth 10
 multiclock off
 
 [engines]
-smtbmc z3
+smtbmc bitwuzla
 
 [script]
 read_verilog -formal fmx_cap_noc.v

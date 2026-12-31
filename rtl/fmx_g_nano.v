@@ -406,24 +406,27 @@ module fmx_g_nano #(
                         end
                     end
                 end
-            end else if (dec_op == OP_VST_SHM) begin
-                for (l = 0; l < LANES; l = l + 1) begin
-                    if (cur_mask[l]) begin
-                        lane_s1   = vec_s1[l*DATA_W +: DATA_W];
-                        lane_s2   = vec_s2[l*DATA_W +: DATA_W];
-                        lane_addr = lane_s1[ADDR_W-1:0] + mem_base_off
-                                  + (mem_warp_stride ? (sel_warp * LANES) : 0)
-                                  + (mem_lane_stride ? l : 0);
-                        if ((lane_addr < arena_limit) && (lane_addr < SHM_WORDS)) begin
-                            lane_bank = lane_addr[BANK_ID_W-1:0];
-                            lane_row  = lane_addr[SHM_AW-1:BANK_ID_W];
-                            shm_wr_en[lane_bank]   = 1'b1;
-                            shm_wr_row[lane_bank]  = lane_row;
-                            shm_wr_data[lane_bank] = lane_s2;
-                        end else begin
-                            // Masked out-of-bounds store: memory is never corrupted
-                            step_oob[l] = 1'b1;
-                        end
+            end
+        end
+
+        // 1b. Independent SHM write port for VST_SHM (must not be blocked by EX3 VRF writeback)
+        if (busy && (warp_halt != {NUM_WARPS{1'b1}}) && issue_allowed && (dec_op == OP_VST_SHM)) begin
+            for (l = 0; l < LANES; l = l + 1) begin
+                if (cur_mask[l]) begin
+                    lane_s1   = vec_s1[l*DATA_W +: DATA_W];
+                    lane_s2   = vec_s2[l*DATA_W +: DATA_W];
+                    lane_addr = lane_s1[ADDR_W-1:0] + mem_base_off
+                              + (mem_warp_stride ? (sel_warp * LANES) : 0)
+                              + (mem_lane_stride ? l : 0);
+                    if ((lane_addr < arena_limit) && (lane_addr < SHM_WORDS)) begin
+                        lane_bank = lane_addr[BANK_ID_W-1:0];
+                        lane_row  = lane_addr[SHM_AW-1:BANK_ID_W];
+                        shm_wr_en[lane_bank]   = 1'b1;
+                        shm_wr_row[lane_bank]  = lane_row;
+                        shm_wr_data[lane_bank] = lane_s2;
+                    end else begin
+                        // Masked out-of-bounds store: memory is never corrupted
+                        step_oob[l] = 1'b1;
                     end
                 end
             end
