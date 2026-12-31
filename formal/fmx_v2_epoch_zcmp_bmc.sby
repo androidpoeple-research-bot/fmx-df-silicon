@@ -1,0 +1,21 @@
+[options]
+mode bmc
+depth 20
+multiclock off
+
+[engines]
+smtbmc z3
+
+[script]
+read_verilog -formal fmx_v2_alu_bchk.v
+read_verilog -formal fmx_v2_csr_epoch.v
+read_verilog -formal fmx_v2_zcmp_fsm.v
+read_verilog -formal fmx_v2_epoch_zcmp_formal.v
+prep -top fmx_v2_epoch_zcmp_formal
+async2sync
+
+[files]
+rtl/v2/fmx_v2_alu_bchk.v
+rtl/v2/fmx_v2_csr_epoch.v
+rtl/v2/fmx_v2_zcmp_fsm.v
+formal/fmx_v2_epoch_zcmp_formal.v
