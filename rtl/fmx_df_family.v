@@ -217,39 +217,37 @@ module fmx_df_family #(
     wire bus_can_issue   = !bus_req_valid || bus_req_ready;
     wire issue_global_ok = !irq_stall && !branch_flush;
 
+    // Unified pre-decoded per-slot static attributes (single decode shared by slot_ready and pairing)
+    wire [WIN_SLOTS-1:0] s_need_rs1, s_need_rs2, s_w0, s_is_ld, s_is_div, s_need2_1, s_is_alu1;
     wire [WIN_SLOTS-1:0] slot_ready;
-    genvar g;
+    genvar g, pg;
     generate
-        for (g = 0; g < WIN_SLOTS; g = g + 1) begin : gen_rdy
+        for (g = 0; g < WIN_SLOTS; g = g + 1) begin : gen_slot_pre
             wire [3:0] op_g  = slot_inst[g][31:28];
+            assign s_is_ld[g]    = (op_g == OP_LOAD);
+            assign s_is_div[g]   = (ENABLE_DSP_FPU != 0) && (op_g == OP_DIV);
+            assign s_need_rs1[g] = (op_g != OP_NOP);
+            assign s_need_rs2[g] = (op_g == OP_ADD) || (op_g == OP_XOR) || (op_g == OP_STORE) ||
+                                   ((ENABLE_DSP_FPU != 0) &&
+                                    ((op_g == OP_MUL) || (op_g == OP_MAC) || (op_g == OP_DIV) ||
+                                     (op_g == OP_FADD) || (op_g == OP_FMUL))) ||
+                                   ((ENABLE_L1_DMA != 0) && (op_g == OP_BNE));
+            assign s_w0[g]       = (op_g != OP_NOP) && (op_g != OP_STORE) && (op_g != OP_BNE);
+            assign s_need2_1[g]  = (op_g == OP_ADD) || (op_g == OP_XOR);
+            assign s_is_alu1[g]  = (op_g == OP_ADD) || (op_g == OP_XOR) || (op_g == OP_ROL) || (op_g == OP_ADDI) || (op_g == OP_NOP);
+        end
+        for (g = 0; g < WIN_SLOTS; g = g + 1) begin : gen_rdy
             wire [4:0] rd_g  = slot_inst[g][27:23];
             wire [4:0] rs1_g = slot_inst[g][22:18];
             wire [4:0] rs2_g = slot_inst[g][17:13];
-            wire need_rs1  = (op_g != OP_NOP);
-            wire need_rs2  = (op_g == OP_ADD) || (op_g == OP_XOR) || (op_g == OP_STORE) ||
-                             (op_g == OP_MUL) || (op_g == OP_MAC) || (op_g == OP_DIV) ||
-                             (op_g == OP_FADD) || (op_g == OP_FMUL) || (op_g == OP_BNE);
-            wire writes_rd = (op_g != OP_NOP) && (op_g != OP_STORE) && (op_g != OP_BNE);
-            wire base_ok   = (op_g != OP_LOAD) || !alu_inflight[rs1_g];
-            wire unit_ok   = (op_g != OP_DIV)  || !div_inflight;
-            wire bus_ok    = (op_g != OP_LOAD) || bus_can_issue;
+            wire base_ok = !s_is_ld[g]  || !alu_inflight[rs1_g];
+            wire unit_ok = !s_is_div[g] || !div_inflight;
+            wire bus_ok  = !s_is_ld[g]  || bus_can_issue;
             assign slot_ready[g] = slot_valid[g] && issue_global_ok
-                && (!need_rs1 || reg_ready[rs1_g])
-                && (!need_rs2 || reg_ready[rs2_g])
-                && (!writes_rd || reg_ready[rd_g])
+                && (!s_need_rs1[g] || reg_ready[rs1_g])
+                && (!s_need_rs2[g] || reg_ready[rs2_g])
+                && (!s_w0[g]       || reg_ready[rd_g])
                 && base_ok && unit_ok && bus_ok;
-        end
-    endgenerate
-
-    // Pre-decoded per-slot pairing attributes across all WIN_SLOTS
-    wire [WIN_SLOTS-1:0] s_is_alu1, s_need2_1, s_w0;
-    genvar pg;
-    generate
-        for (pg = 0; pg < WIN_SLOTS; pg = pg + 1) begin : gen_pair_pre
-            wire [3:0] op_p = slot_inst[pg][31:28];
-            assign s_w0[pg]      = (op_p != OP_NOP) && (op_p != OP_STORE) && (op_p != OP_BNE);
-            assign s_need2_1[pg] = (op_p == OP_ADD) || (op_p == OP_XOR);
-            assign s_is_alu1[pg] = (op_p == OP_ADD) || (op_p == OP_XOR) || (op_p == OP_ROL) || (op_p == OP_ADDI) || (op_p == OP_NOP);
         end
     endgenerate
 
@@ -510,19 +508,43 @@ module fmx_df_family #(
         endcase
     end
 
+    // 2-level balanced bypass tree:
+    //   Early branch (registered s4/ld/rf, plus DSP/FPU/DIV when ENABLE_DSP_FPU!=0) evaluates in parallel with Stage-3 ALU.
+    //   Late branch (ex_res0/ex_res1) sits directly at the final 2:1 root mux to cut Stage 2->3 delay with zero stalls.
     function [31:0] fwd_val;
         input [4:0]  r;
         input [31:0] rf_v;
+        reg        hit_s3_1, hit_s3_0, hit_s3;
+        reg        hit_s4_1, hit_s4_0, ea_hit_s4;
+        reg        hit_ld;
+        reg [31:0] ex_sel_v, ea_val_s4, ea_val_lo, early_v;
         begin
-            if      (s3_w1 && s3_rd1 == r)                                    fwd_val = ex_res1;
-            else if (s3_w0 && s3_rd0 == r)                                    fwd_val = ex_res0;
-            else if (s4_w1 && s4_rd1 == r)                                    fwd_val = s4_res1;
-            else if (s4_w0 && s4_rd0 == r)                                    fwd_val = s4_res0;
-            else if ((ENABLE_DSP_FPU != 0) && mul_s3_v && mul_s3_rd == r)     fwd_val = mul_s3_res;
-            else if ((ENABLE_DSP_FPU != 0) && fpu_s3_v && fpu_s3_rd == r)     fwd_val = fpu_s3_res;
-            else if ((ENABLE_DSP_FPU != 0) && div_done_v && div_done_rd == r) fwd_val = div_done_res;
-            else if (ld_core_resp && bus_resp_rd == r)                        fwd_val = burst_sel_word;
-            else                                                              fwd_val = rf_v;
+            // Late-arriving Stage-3 ALU path (root mux select & data)
+            hit_s3_1 = s3_w1 && (s3_rd1 == r);
+            hit_s3_0 = s3_w0 && (s3_rd0 == r);
+            hit_s3   = hit_s3_1 | hit_s3_0;
+            ex_sel_v = hit_s3_1 ? ex_res1 : ex_res0;
+
+            // Early registered sources (parallel to alu32)
+            hit_s4_1  = s4_w1 && (s4_rd1 == r);
+            hit_s4_0  = s4_w0 && (s4_rd0 == r);
+            ea_hit_s4 = hit_s4_1 | hit_s4_0;
+            ea_val_s4 = hit_s4_1 ? s4_res1 : s4_res0;
+            hit_ld    = ld_core_resp && (bus_resp_rd == r);
+
+            if (ENABLE_DSP_FPU == 0) begin
+                // Lean 5-way balanced tree for FMX-Nano: (s4_1, s4_0, ld, rf_v) || (ex_res1, ex_res0)
+                ea_val_lo = hit_ld ? burst_sel_word : rf_v;
+            end else begin
+                // Full 8-way balanced tree for FMX-Pro/Ultra preserving exact priority order
+                ea_val_lo = ((mul_s3_v && (mul_s3_rd == r)) || (fpu_s3_v && (fpu_s3_rd == r)))
+                            ? ((mul_s3_v && (mul_s3_rd == r)) ? mul_s3_res : fpu_s3_res)
+                            : ((div_done_v && (div_done_rd == r)) ? div_done_res
+                               : (hit_ld ? burst_sel_word : rf_v));
+            end
+            early_v = ea_hit_s4 ? ea_val_s4 : ea_val_lo;
+
+            fwd_val = hit_s3 ? ex_sel_v : early_v;
         end
     endfunction
 
@@ -557,24 +579,37 @@ module fmx_df_family #(
             for (k = 0; k < WIN_SLOTS; k = k + 1) slot_valid[k] <= 1'b0;
             for (k = 0; k < 4; k = k + 1) begin
                 wg_valid[k] <= 1'b0;
-                l1_valid[k] <= 1'b0;
+                if (ENABLE_L1_DMA != 0) l1_valid[k] <= 1'b0;
             end
-            for (k = 0; k < 16; k = k + 1) bht[k] <= 2'b10;
-            l1_repl_ptr <= 2'd0; pf_last_line <= 12'hFFF; pf_pending <= 1'b0;
+            if (ENABLE_L1_DMA != 0) begin
+                for (k = 0; k < 16; k = k + 1) bht[k] <= 2'b10;
+                l1_repl_ptr  <= 2'd0;
+                pf_last_line <= 12'hFFF;
+                pf_pending   <= 1'b0;
+                br_idx_cnt   <= 4'd0;
+                l1q_v        <= 1'b0;
+                s2_pred0     <= 1'b0;
+                s3_pred0     <= 1'b0;
+                s3_is_bne0   <= 1'b0;
+            end
             dma_busy <= 1'b0; dma_done <= 1'b0;
             irq_pending <= 8'd0; irq_service_rem <= 3'd0; irq_ack <= 1'b0; irq_serviced_cnt <= 32'd0;
-            branch_flush <= 1'b0; mispred_cnt <= 32'd0; br_idx_cnt <= 4'd0;
-            s2_v0 <= 0; s2_v1 <= 0; s2_pred0 <= 0; s2_inf0 <= 0; s2_is_div0 <= 0;
-            s3_v0 <= 0; s3_v1 <= 0; s3_pred0 <= 0;
+            branch_flush <= 1'b0; mispred_cnt <= 32'd0;
+            s2_v0 <= 0; s2_v1 <= 0; s2_inf0 <= 0;
+            s3_v0 <= 0; s3_v1 <= 0;
             s3_inf0 <= 0; s3_w0_r <= 0; s3_w1_r <= 0;
-            s3_is_div0 <= 0; s3_is_bne0 <= 0; s3_is_store0 <= 0; s3_to_s4_0 <= 0;
-            s3_is_mul0 <= 0; s3_is_mac0 <= 0; s3_is_fpu0 <= 0; s3_is_fmul0 <= 0;
+            s3_is_store0 <= 0; s3_to_s4_0 <= 0;
             s4_v0 <= 0; s4_v1 <= 0; s4_inf0 <= 0; s4_w0_r <= 0; s4_w1_r <= 0;
             s2_inf_mask <= 32'd0; s3_inf_mask <= 32'd0; s4_inf_mask <= 32'd0;
-            l1q_v <= 1'b0;
-            mul_s1_v <= 0; mul_s2_v <= 0; mul_s3_v <= 0;
-            div_busy <= 0; div_done_v <= 0; div_cnt <= 0;
-            fpu_s1_v <= 0; fpu_s2_v <= 0; fpu_s3_v <= 0;
+            if (ENABLE_DSP_FPU != 0) begin
+                s2_is_div0 <= 1'b0;
+                s3_is_div0 <= 1'b0;
+                s3_is_mul0 <= 1'b0; s3_is_mac0 <= 1'b0;
+                s3_is_fpu0 <= 1'b0; s3_is_fmul0 <= 1'b0;
+                mul_s1_v <= 1'b0; mul_s2_v <= 1'b0; mul_s3_v <= 1'b0;
+                div_busy <= 1'b0; div_done_v <= 1'b0; div_cnt <= 6'd0;
+                fpu_s1_v <= 1'b0; fpu_s2_v <= 1'b0; fpu_s3_v <= 1'b0;
+            end
             bus_req_valid <= 0; bus_req_addr <= 0; bus_req_is_dma <= 0; bus_req_rd <= 0; bus_req_woff <= 0;
             bus_st_valid <= 0; bus_st_addr <= 0; bus_st_wdata <= 0;
             trap_oob <= 0; retired_cnt <= 0; cycle_cnt <= 0;
@@ -644,7 +679,8 @@ module fmx_df_family #(
             // STAGE 1A: Early AGU + Dispatch (Ultra splits L1 lookup into Stage 1B)
             if (!br_mispred) begin
                 if (iss0_is_ld) begin
-                    s2_v0 <= 1'b0; s2_inf0 <= 1'b0; s2_is_div0 <= 1'b0;
+                    s2_v0 <= 1'b0; s2_inf0 <= 1'b0;
+                    if (ENABLE_DSP_FPU != 0) s2_is_div0 <= 1'b0;
                     if (!l1q_stall) begin
                         slot_valid[iss0_idx]        <= 1'b0;
                         reg_ready[iss0_inst[27:23]] <= 1'b0;
@@ -679,7 +715,7 @@ module fmx_df_family #(
 
                     s2_v0      <= iss0_en;
                     s2_inf0    <= iss0_en && (iss0_op != OP_STORE) && (iss0_op != OP_BNE);
-                    s2_is_div0 <= iss0_en && (iss0_op == OP_DIV);
+                    if (ENABLE_DSP_FPU != 0) s2_is_div0 <= iss0_en && (iss0_op == OP_DIV);
                     if (iss0_en) begin
                         slot_valid[iss0_idx] <= 1'b0;
                         s2_op0   <= iss0_op;
@@ -687,7 +723,7 @@ module fmx_df_family #(
                         s2_rs1_0 <= iss0_inst[22:18];
                         s2_rs2_0 <= iss0_inst[17:13];
                         s2_imm0  <= iss0_inst[12:0];
-                        s2_pred0 <= slot_pred[iss0_idx];
+                        if (ENABLE_L1_DMA != 0) s2_pred0 <= slot_pred[iss0_idx];
                         if (iss0_is_long) reg_ready[iss0_inst[27:23]] <= 1'b0;
                     end
                 end
@@ -710,21 +746,26 @@ module fmx_df_family #(
             end
 
             // STAGE 2 -> STAGE 3 (pre-decode s2_op0/s2_op1 into 1-bit registered flags)
-            s3_v0 <= s2_v0; s3_op0 <= s2_op0; s3_rd0 <= s2_rd0; s3_imm0 <= s2_imm0; s3_pred0 <= s2_pred0;
+            s3_v0 <= s2_v0; s3_op0 <= s2_op0; s3_rd0 <= s2_rd0; s3_imm0 <= s2_imm0;
             s3_inf_mask  <= s2_inf_mask;
             s3_inf0      <= s2_v0 && (s2_op0 != OP_STORE) && (s2_op0 != OP_BNE);
             s3_w0_r      <= s2_v0 && (s2_op0 == OP_ADD || s2_op0 == OP_XOR || s2_op0 == OP_ROL || s2_op0 == OP_ADDI);
-            s3_is_div0   <= s2_v0 && (s2_op0 == OP_DIV);
-            s3_is_bne0   <= s2_v0 && (s2_op0 == OP_BNE);
             s3_is_store0 <= s2_v0 && (s2_op0 == OP_STORE);
             s3_to_s4_0   <= s2_v0 && (s2_op0 <= OP_ADDI);
-            s3_is_mul0   <= s2_v0 && (s2_op0 == OP_MUL || s2_op0 == OP_MAC);
-            s3_is_mac0   <= (s2_op0 == OP_MAC);
-            s3_is_fpu0   <= s2_v0 && (s2_op0 == OP_FADD || s2_op0 == OP_FMUL);
-            s3_is_fmul0  <= (s2_op0 == OP_FMUL);
+            if (ENABLE_L1_DMA != 0) begin
+                s3_pred0   <= s2_pred0;
+                s3_is_bne0 <= s2_v0 && (s2_op0 == OP_BNE);
+            end
             s3_a0 <= fwd_val(s2_rs1_0, rf[s2_rs1_0]);
             s3_b0 <= fwd_val(s2_rs2_0, rf[s2_rs2_0]);
-            s3_acc0 <= fwd_val(s2_rd0, rf[s2_rd0]);
+            if (ENABLE_DSP_FPU != 0) begin
+                s3_is_div0   <= s2_v0 && (s2_op0 == OP_DIV);
+                s3_is_mul0   <= s2_v0 && (s2_op0 == OP_MUL || s2_op0 == OP_MAC);
+                s3_is_mac0   <= (s2_op0 == OP_MAC);
+                s3_is_fpu0   <= s2_v0 && (s2_op0 == OP_FADD || s2_op0 == OP_FMUL);
+                s3_is_fmul0  <= (s2_op0 == OP_FMUL);
+                s3_acc0      <= fwd_val(s2_rd0, rf[s2_rd0]);
+            end
 
             s3_v1 <= s2_v1; s3_op1 <= s2_op1; s3_rd1 <= s2_rd1; s3_imm1 <= s2_imm1;
             s3_w1_r <= s2_v1 && (s2_op1 == OP_ADD || s2_op1 == OP_XOR || s2_op1 == OP_ROL || s2_op1 == OP_ADDI);
@@ -899,11 +940,11 @@ module fmx_df_family #(
                 if (fetch_ready) begin
                     if (fetch_valid0 && f0_ok) begin
                         slot_inst[f0_idx] <= fetch_inst0;
-                        slot_pred[f0_idx] <= fetch_pred0;
+                        if (ENABLE_L1_DMA != 0) slot_pred[f0_idx] <= fetch_pred0;
                     end
                     if (fetch_valid1 && f1_ok) begin
                         slot_inst[f1_idx] <= fetch_inst1;
-                        slot_pred[f1_idx] <= 1'b0;
+                        if (ENABLE_L1_DMA != 0) slot_pred[f1_idx] <= 1'b0;
                     end
                 end
             end
