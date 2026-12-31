@@ -678,7 +678,7 @@ module fmx_bb_modem #(
     wire signed [15:0] demap_i_mag = QAM16_THRESH - demap_abs_i;
     wire signed [15:0] demap_q_mag = QAM16_THRESH - demap_abs_q;
 
-    wire              demap_mod_eff = (wr_fire && (wr_addr_word == REG_CTRL)) ? wr_data[5] : ctrl_mod_mode;
+    wire              demap_mod_eff = (wr_do && (wr_addr == REG_CTRL)) ? wr_data[5] : ctrl_mod_mode;
     wire signed [7:0] llr0_next = sat8(demap_i >>> 7);
     wire signed [7:0] llr1_next = demap_mod_eff ? sat8(demap_i_mag >>> 7) : sat8(demap_q >>> 7);
     wire signed [7:0] llr2_next = demap_mod_eff ? sat8(demap_q >>> 7)     : 8'sd0;
