@@ -85,7 +85,7 @@ module tb_fmx_pro_v2;
 
     // Fault injection control
     reg        inject_dtcm_fault_on_zcmp;
-    reg [31:0] inject_fault_countdown;
+    reg [31:0] zcmp_uop_cnt;
     reg [15:0] last_dtcm_epoch_seen;
     reg [15:0] last_noc_epoch_seen;
     reg        noc_seen_req;
@@ -175,7 +175,7 @@ module tb_fmx_pro_v2;
         dtcm_fault = 1'b0;
         dtcm_rdata = 32'd0;
         if (dtcm_req) begin
-            if (inject_dtcm_fault_on_zcmp && dbg_zcmp_active && (inject_fault_countdown == 32'd0)) begin
+            if (inject_dtcm_fault_on_zcmp && dbg_zcmp_active && (zcmp_uop_cnt == 32'd1)) begin
                 dtcm_fault = 1'b1;
             end else if ((dtcm_addr >= DTCM_BASE) && (dtcm_addr < (DTCM_BASE + 32'h0000_4000))) begin
                 dtcm_rdata = dtcm[dtcm_addr[13:2]];
@@ -195,8 +195,12 @@ module tb_fmx_pro_v2;
                 if (dtcm_be[3]) dtcm[dtcm_addr[13:2]][31:24] <= dtcm_wdata[31:24];
             end
         end
-        if (rst_n && inject_dtcm_fault_on_zcmp && dbg_zcmp_active && (inject_fault_countdown > 32'd0)) begin
-            inject_fault_countdown <= inject_fault_countdown - 32'd1;
+        if (!rst_n) begin
+            zcmp_uop_cnt <= 32'd0;
+        end else if (dbg_zcmp_active) begin
+            zcmp_uop_cnt <= zcmp_uop_cnt + 32'd1;
+        end else begin
+            zcmp_uop_cnt <= 32'd0;
         end
     end
 
@@ -234,9 +238,14 @@ module tb_fmx_pro_v2;
         end
     end
 
-    // Trap monitor
-    always @(posedge clk) begin
-        if (rst_n && dbg_trap_taken) begin
+    // Trap monitor (single-driver NBA with async reset for Verilator/Icarus parity)
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            saw_bounds_trap     <= 1'b0;
+            saw_zcmp_abort_trap <= 1'b0;
+            abort_mepc          <= 32'd0;
+            abort_cause         <= 32'd0;
+        end else if (dbg_trap_taken) begin
             if (dbg_trap_cause == 32'h0000_0018)
                 saw_bounds_trap <= 1'b1;
             if (dbg_zcmp_active) begin
@@ -334,11 +343,6 @@ module tb_fmx_pro_v2;
             ext_irq                   = 1'b0;
             ext_irq_cause             = 32'h8000_000B;
             inject_dtcm_fault_on_zcmp = 1'b0;
-            inject_fault_countdown    = 32'd0;
-            saw_bounds_trap           = 1'b0;
-            saw_zcmp_abort_trap       = 1'b0;
-            abort_mepc                = 32'd0;
-            abort_cause               = 32'd0;
             repeat (4) @(posedge clk);
             @(negedge clk);
             rst_n = 1'b1;
@@ -528,8 +532,7 @@ module tb_fmx_pro_v2;
         put_w32(32'h100, enc_i(12'h0EE, 5'd0, 3'b000, 5'd22, OP_IMM));    // trap handler sentinel
 
         do_reset();
-        inject_dtcm_fault_on_zcmp = 1'b1;
-        inject_fault_countdown    = 32'd1; // fault on 2nd micro-op mid-sequence!
+        inject_dtcm_fault_on_zcmp = 1'b1; // fault when zcmp_uop_cnt == 1 (2nd micro-op mid-sequence)
         sp_saved                  = 32'h0001_0100;
         wait (dut.gpr[22] == 32'hEE);
         check_eq({31'd0, saw_zcmp_abort_trap}, 32'd1,            "Zcmp abort trap taken");
