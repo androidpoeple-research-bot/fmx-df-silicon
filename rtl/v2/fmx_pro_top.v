@@ -640,7 +640,7 @@ module fmx_pro_top #(
     assign itcm_addr = pc_reg;
 
     // D-TCM mux: Zcmp FSM owns port when active, otherwise EX/MEM stage
-    wire dtcm_zcmp_req  = zcmp_active && zcmp_uop_mem_en && zcmp_addr_in_dtcm && !zcmp_fault_or_irq;
+    wire dtcm_zcmp_req  = zcmp_active && zcmp_uop_mem_en && zcmp_addr_in_dtcm && !(ext_irq && mie_out);
     wire dtcm_exmem_req = !zcmp_active && exmem_valid && exmem_mem_en && exmem_addr_in_dtcm && !exmem_trap;
 
     assign dtcm_req   = dtcm_zcmp_req || dtcm_exmem_req;
@@ -651,7 +651,7 @@ module fmx_pro_top #(
     assign dtcm_epoch = active_epoch;
 
     // 64-bit Cap-NoC bridge (active_epoch[15:0] attached atomically)
-    wire noc_zcmp_req  = zcmp_active && zcmp_uop_mem_en && !zcmp_addr_in_dtcm && !zcmp_fault_or_irq && !noc_pending;
+    wire noc_zcmp_req  = zcmp_active && zcmp_uop_mem_en && !zcmp_addr_in_dtcm && !(ext_irq && mie_out) && !noc_pending;
     wire noc_exmem_req = !zcmp_active && exmem_valid && exmem_mem_en && !exmem_addr_in_dtcm && !exmem_trap && !noc_pending;
 
     assign noc_req_valid = noc_zcmp_req || noc_exmem_req || noc_pending;

@@ -29,11 +29,11 @@ module tb_fmx_pro_v2;
     localparam [6:0] OP_CUSTOM0 = 7'b0001011;
     localparam [6:0] OP_CUSTOM1 = 7'b0101011;
 
-    // Zcmp 16-bit encodings (RV32 Zcmp: quadrant 2, funct3=101, bits[12:8]=11000 push / 11010 pop / 11110 popretz)
-    // cm.push   {ra, s0}, -16  -> rlist=5 (ra,s0), spimm=0 -> 16'hB852
-    // cm.popretz {ra, s0}, 16  -> rlist=5 (ra,s0), spimm=0 -> 16'hBC52
-    localparam [15:0] INST_CM_PUSH_RAS0    = 16'hB852;
-    localparam [15:0] INST_CM_POPRETZ_RAS0 = 16'hBC52;
+    // Zcmp 16-bit encodings (locked fmx_v2_rvc_dec/zcmp_fsm encoding: 16'b1011_1000_subop[1:0]_rlist[3:0]_10)
+    // cm.push    {ra, s0}, -16 -> subop=2'b00, rlist=4'd5 (0101) -> 16'hB816
+    // cm.popretz {ra, s0}, 16  -> subop=2'b11, rlist=4'd5 (0101) -> 16'hB8D6
+    localparam [15:0] INST_CM_PUSH_RAS0    = 16'hB816;
+    localparam [15:0] INST_CM_POPRETZ_RAS0 = 16'hB8D6;
 
     reg         clk;
     reg         rst_n;
