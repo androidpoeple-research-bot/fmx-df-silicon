@@ -1,4 +1,4 @@
-name: FMX-DF Cloud EDA Simulation & Synthesis
+name: FMX-DF Cloud EDA Simulation, Formal & Synthesis
 
 on:
   push:
@@ -7,6 +7,7 @@ on:
     paths:
       - "rtl/**"
       - "tb/**"
+      - "formal/**"
       - "scripts/**"
       - ".github/workflows/**"
   workflow_dispatch:
@@ -16,13 +17,18 @@ on:
         required: false
         default: true
         type: boolean
+      run_formal:
+        description: "Run SymbiYosys BMC + Yosys formal equivalence checks"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
 
 jobs:
   static-checks:
-    name: Static Checks (YAML + RTL + Python)
+    name: Static Checks (YAML + RTL + Verible + Python)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -40,16 +46,95 @@ jobs:
       - name: Run Python script syntax checks
         run: python3 -m py_compile scripts/*.py
 
-      - name: Run Verilator & Yosys hierarchy static lint on all 3 tiers
+      - name: Run Verilator, Verible & Yosys static signoff on all 3 tiers
         run: |
-          sudo apt-get install -y -qq verilator yosys
+          sudo apt-get install -y -qq verilator yosys curl tar
+          VERIBLE_TAG="v0.0-4080-ga0a8d8eb"
+          VERIBLE_TGZ="verible-${VERIBLE_TAG}-linux-static-x86_64.tar.gz"
+          curl -fsSL --retry 3 \
+            "https://github.com/chipsalliance/verible/releases/download/${VERIBLE_TAG}/${VERIBLE_TGZ}" \
+            -o "/tmp/${VERIBLE_TGZ}"
+          tar -xzf "/tmp/${VERIBLE_TGZ}" -C /tmp
+          "/tmp/verible-${VERIBLE_TAG}/bin/verible-verilog-syntax" rtl/fmx_df_family.v formal/fmx_formal.v
           for top in fmx_nano fmx_pro fmx_ultra; do
-            echo "=== Static lint: ${top} ==="
-            verilator --lint-only --top-module "${top}" \
+            echo "=== Static lint & netlist integrity: ${top} ==="
+            verilator --lint-only -Wall --top-module "${top}" \
               -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNOPTFLAT -Wno-BLKSEQ -Wno-INITIALDLY -Wno-LATCH \
+              -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Wno-VARHIDDEN -Wno-SYNCASYNCNET \
+              -Wno-EOFNEWLINE -Wno-CASEINCOMPLETE -Wno-UNSIGNED -Wno-PINCONNECTEMPTY \
               rtl/fmx_df_family.v
-            yosys -q -p "read_verilog rtl/fmx_df_family.v; hierarchy -check -top ${top}"
+            yosys -q -p "read_verilog rtl/fmx_df_family.v; hierarchy -check -top ${top}; proc; opt_clean; scc -expect 0; check -assert"
           done
+          echo "=== Formal harness elaboration check ==="
+          yosys -q -p "read_verilog -formal rtl/fmx_df_family.v formal/fmx_formal.v; prep -top fmx_formal; async2sync; scc -expect 0; check -assert"
+
+  formal:
+    name: Formal Verification (SymbiYosys BMC + Equivalence)
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_formal }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install OSS CAD Suite (Yosys + SymbiYosys + Z3)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq curl tar gzip
+          OSS_TAG="2026-12-27"
+          OSS_DATE="20261227"
+          OSS_TGZ="oss-cad-suite-linux-x64-${OSS_DATE}.tgz"
+          curl -fsSL --retry 3 \
+            "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/${OSS_TAG}/${OSS_TGZ}" \
+            -o "/tmp/${OSS_TGZ}"
+          mkdir -p /tmp/oss-cad
+          tar -xzf "/tmp/${OSS_TGZ}" -C /tmp/oss-cad
+          echo "/tmp/oss-cad/oss-cad-suite/bin" >> "$GITHUB_PATH"
+
+      - name: Run SymbiYosys BMC safety proofs on fmx_nano
+        run: |
+          mkdir -p out
+          sby -f formal/fmx_nano_bmc.sby -d out/formal_bmc | tee out/fmx_nano_bmc.log
+
+      - name: Run Yosys sequential formal equivalence check (pre-opt vs post-opt)
+        run: |
+          mkdir -p out
+          yosys -p "
+            read_verilog rtl/fmx_df_family.v;
+            prep -top fmx_nano -flatten;
+            async2sync;
+            design -stash gold;
+            read_verilog rtl/fmx_df_family.v;
+            prep -top fmx_nano -flatten;
+            async2sync;
+            opt -fast;
+            opt_merge -share_all;
+            design -stash gate;
+            design -copy-from gold -as gold fmx_nano;
+            design -copy-from gate -as gate fmx_nano;
+            equiv_make gold gate equiv;
+            prep -top equiv;
+            equiv_simple -undef;
+            equiv_induct -undef;
+            equiv_status -assert
+          " | tee out/fmx_nano_equiv.log
+
+      - name: Write formal signoff summary
+        run: |
+          {
+            echo "### Formal Signoff (fmx_nano)"
+            echo '```text'
+            tail -n 20 out/fmx_nano_bmc.log
+            grep -E "Found [0-9]+ \\\$equiv cells|Equivalence successfully proven|Proved [0-9]+" out/fmx_nano_equiv.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload formal verification artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: formal-signoff
+          path: out/
+          retention-days: 14
 
   sim:
     name: Sim (${{ matrix.label }})
@@ -89,22 +174,64 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq verilator iverilog
 
-      - name: Run Verilator simulation with FST waveform
+      - name: Run Verilator simulation with FST waveform and coverage
         env:
           SIM_LABEL: ${{ matrix.label }}
           SIM_TIER: ${{ matrix.tier }}
           SIM_SCEN: ${{ matrix.scen }}
         run: |
-          mkdir -p out
-          verilator --binary --timing --trace-fst \
+          mkdir -p out/cov_annotated
+          verilator --binary --timing --trace-fst --coverage \
             --top-module tb_fmx_family --timescale 1ns/1ps \
             -Wno-TIMESCALEMOD -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNOPTFLAT -Wno-BLKSEQ -Wno-INITIALDLY -Wno-LATCH \
             "-GTIER=${SIM_TIER}" "-GSCEN=${SIM_SCEN}" "-GVCD_OUT=\"out/${SIM_LABEL}.fst\"" \
             --Mdir build_verilator \
             rtl/fmx_df_family.v tb/tb_fmx_family.v
-          ./build_verilator/Vtb_fmx_family | tee "out/${SIM_LABEL}_verilator.log"
+          ./build_verilator/Vtb_fmx_family +verilator+coverage+file+"out/${SIM_LABEL}_coverage.dat" | tee "out/${SIM_LABEL}_verilator.log"
           grep -q "Retired=200" "out/${SIM_LABEL}_verilator.log"
           grep -q "OOB=0" "out/${SIM_LABEL}_verilator.log"
+          if [ -f "out/${SIM_LABEL}_coverage.dat" ]; then
+            verilator_coverage --rank --annotate out/cov_annotated \
+              --annotate-points "out/${SIM_LABEL}_coverage.dat" | tee "out/${SIM_LABEL}_cov_rank.log"
+          elif [ -f coverage.dat ]; then
+            mv coverage.dat "out/${SIM_LABEL}_coverage.dat"
+            verilator_coverage --rank --annotate out/cov_annotated \
+              --annotate-points "out/${SIM_LABEL}_coverage.dat" | tee "out/${SIM_LABEL}_cov_rank.log"
+          fi
+          python3 - "out/${SIM_LABEL}_coverage.dat" "out/${SIM_LABEL}_cov_summary.log" << 'PYEOF'
+          import os, re, sys
+          cov_path, out_path = sys.argv[1], sys.argv[2]
+          if not os.path.exists(cov_path):
+              msg = "Verilator coverage: coverage.dat not generated\n"
+              open(out_path, "w", encoding="utf-8").write(msg)
+              print(msg, end="")
+              sys.exit(0)
+          totals = {}
+          hits = {}
+          with open(cov_path, encoding="utf-8", errors="ignore") as f:
+              for line in f:
+                  if not line.startswith("C "):
+                      continue
+                  m_t = re.search(r"t\x02([^\x01\s]+)", line)
+                  ctype = m_t.group(1) if m_t else "other"
+                  parts = line.strip().split()
+                  try:
+                      cnt = int(parts[-1])
+                  except (ValueError, IndexError):
+                      cnt = 0
+                  totals[ctype] = totals.get(ctype, 0) + 1
+                  if cnt > 0:
+                      hits[ctype] = hits.get(ctype, 0) + 1
+          lines = ["Verilator coverage summary:"]
+          for ctype in sorted(totals):
+              t = totals[ctype]
+              h = hits.get(ctype, 0)
+              pct = 100.0 * h / t if t else 0.0
+              lines.append(f"  {ctype}: {h}/{t} ({pct:.1f}%)")
+          text = "\n".join(lines) + "\n"
+          open(out_path, "w", encoding="utf-8").write(text)
+          print(text, end="")
+          PYEOF
 
       - name: Run Icarus Verilog + exact active-window VCD toggle audit
         env:
@@ -129,11 +256,12 @@ jobs:
             echo "### ${SIM_LABEL}"
             echo '```text'
             cat "out/${SIM_LABEL}_verilator.log"
+            cat "out/${SIM_LABEL}_cov_summary.log"
             cat "out/${SIM_LABEL}_toggles.log"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload simulation artifacts (FST waveform + logs)
+      - name: Upload simulation artifacts (FST waveform + coverage + logs)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sim-${{ matrix.label }}
@@ -158,7 +286,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq yosys curl
 
-      - name: Run Yosys + ABC CMOS2 baseline synthesis
+      - name: Run Yosys + ABC CMOS2 baseline synthesis & netlist signoff
         env:
           SYNTH_TOP: ${{ matrix.top }}
         run: |
@@ -166,6 +294,8 @@ jobs:
           yosys -p "
             read_verilog rtl/fmx_df_family.v;
             synth -top ${SYNTH_TOP} -flatten -noabc;
+            scc -expect 0;
+            check -assert;
             abc -fast -g cmos2;
             stat;
             ltp -noff
@@ -185,7 +315,7 @@ jobs:
             abc -liberty /tmp/nangate45.lib -script /tmp/abc_sta.script;
             stat -liberty /tmp/nangate45.lib
           " | tee "out/${SYNTH_TOP}_nangate45.log"
-          python3 - "out/${SYNTH_TOP}_nangate45.log" "out/${SYNTH_TOP}_sta.log" << 'EOF'
+          python3 - "out/${SYNTH_TOP}_nangate45.log" "out/${SYNTH_TOP}_sta.log" << 'PYEOF'
           import re, sys
           log_text = open(sys.argv[1], encoding="utf-8", errors="ignore").read()
           m = re.findall(r"Delay\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*ps", log_text)
@@ -197,7 +327,7 @@ jobs:
           summary = f"Nangate45 45nm Buffered STA: Delay = {delay_ps:.2f} ps | Buffered Comb Fmax = {fmax_mhz:.1f} MHz\n"
           open(sys.argv[2], "w", encoding="utf-8").write(summary)
           print(summary, end="")
-          EOF
+          PYEOF
 
       - name: Write synthesis summary
         env:
