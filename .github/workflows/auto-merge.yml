@@ -1,0 +1,59 @@
+name: Auto-Merge (Same-Repo Zero-Zizmor)
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+jobs:
+  auto-merge:
+    name: Reconcile Auto-Merge
+    if: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Enable or disable auto-merge for trusted same-repo PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REPO: ${{ github.repository }}
+          TARGET_PR: ${{ github.event.pull_request.number }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${TARGET_PR}" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid PR number: ${TARGET_PR}"
+            exit 1
+          fi
+
+          labels_json="$(gh pr view "${TARGET_PR}" --repo "${TARGET_REPO}" --json labels --jq '[.labels[].name]')"
+          hold_flag="$(python3 - "${labels_json}" << 'PYEOF'
+          import json, sys
+          names = {str(x).lower() for x in json.loads(sys.argv[1])}
+          blocked = {"hold", "do-not-merge", "wip", "manual-merge"}
+          print("true" if (names & blocked) else "false")
+          PYEOF
+          )"
+
+          if [ "${IS_DRAFT}" = "true" ] || [ "${hold_flag}" = "true" ]; then
+            echo "PR #${TARGET_PR} is draft (${IS_DRAFT}) or held (${hold_flag}); ensuring auto-merge is disabled."
+            gh pr merge "${TARGET_PR}" --repo "${TARGET_REPO}" --disable-auto >/dev/null 2>&1 || true
+            exit 0
+          fi
+
+          merge_err="$(mktemp)"
+          trap 'rm -f "${merge_err}"' EXIT
+          if gh pr merge "${TARGET_PR}" --repo "${TARGET_REPO}" --auto --squash 2>"${merge_err}"; then
+            echo "Enabled auto-merge (--auto --squash) on PR #${TARGET_PR}."
+          elif grep -qi "clean status" "${merge_err}"; then
+            echo "PR #${TARGET_PR} is already CLEAN; waiting for branch protection or merging on green."
+            cat "${merge_err}"
+          else
+            cat "${merge_err}" >&2
+            exit 1
+          fi
