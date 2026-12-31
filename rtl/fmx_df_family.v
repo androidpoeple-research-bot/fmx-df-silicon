@@ -76,7 +76,18 @@ module fmx_df_family #(
     localparam OP_DIV   = 4'd9;
     localparam OP_FADD  = 4'd10;
     localparam OP_FMUL  = 4'd11;
-    localparam OP_BNE   = 4'd12;
+    localparam OP_BNE     = 4'd12;
+    localparam OP_ALU_EXT = 4'd13;
+    localparam OP_LUI     = 4'd14;
+    localparam OP_BITI    = 4'd15;
+
+    // 6-way branch sub-opcodes carried in unused rd[2:0] field of OP_BNE (rd=0 stays BNE)
+    localparam BR_BNE     = 3'd0;
+    localparam BR_BEQ     = 3'd1;
+    localparam BR_BLT     = 3'd2;
+    localparam BR_BGE     = 3'd3;
+    localparam BR_BLTU    = 3'd4;
+    localparam BR_BGEU    = 3'd5;
 
     // Tier-differentiated pipeline depth:
     //   0 = Nano/Pro (4-stage zero-interlock, balanced 2-level fwd_val with EX bypass)
@@ -231,7 +242,18 @@ module fmx_df_family #(
     // =========================================================================
     wire div_inflight = (ENABLE_DSP_FPU != 0) && (div_busy || s2_is_div0 || s3_is_div0);
     wire br_is_s3        = (ENABLE_L1_DMA != 0) && s3_is_bne0;
-    wire br_actual_taken = (s3_a0 != s3_b0);
+    reg  br_actual_taken;
+    always @(*) begin
+        case (s3_rd0[2:0])
+            BR_BNE:  br_actual_taken = (s3_a0 != s3_b0);
+            BR_BEQ:  br_actual_taken = (s3_a0 == s3_b0);
+            BR_BLT:  br_actual_taken = ($signed(s3_a0) < $signed(s3_b0));
+            BR_BGE:  br_actual_taken = ($signed(s3_a0) >= $signed(s3_b0));
+            BR_BLTU: br_actual_taken = (s3_a0 < s3_b0);
+            BR_BGEU: br_actual_taken = (s3_a0 >= s3_b0);
+            default: br_actual_taken = (s3_a0 != s3_b0);
+        endcase
+    end
     wire br_mispred      = br_is_s3 && (br_actual_taken != s3_pred0);
 
     wire bus_can_issue   = !bus_req_valid || bus_req_ready;
@@ -504,13 +526,43 @@ module fmx_df_family #(
         input [31:0] b;
         input [12:0] imm;
         reg [4:0] sh;
+        reg [4:0] bsh;
         begin
-            sh = imm[4:0];
+            sh  = imm[4:0];
+            bsh = b[4:0];
             case (op)
                 OP_ADD:  alu32 = a + b;
                 OP_XOR:  alu32 = a ^ b;
                 OP_ROL:  alu32 = (a << sh) | (a >> (6'd32 - {1'b0, sh}));
                 OP_ADDI: alu32 = a + {{19{imm[12]}}, imm};
+                OP_ALU_EXT: begin
+                    case (imm[3:0])
+                        4'd0:    alu32 = a - b;                                            // SUB
+                        4'd1:    alu32 = a & b;                                            // AND
+                        4'd2:    alu32 = a | b;                                            // OR
+                        4'd3:    alu32 = a << bsh;                                         // SLL
+                        4'd4:    alu32 = a >> bsh;                                         // SRL
+                        4'd5:    alu32 = $signed(a) >>> bsh;                               // SRA
+                        4'd6:    alu32 = ($signed(a) < $signed(b)) ? 32'd1 : 32'd0;        // SLT
+                        4'd7:    alu32 = (a < b) ? 32'd1 : 32'd0;                          // SLTU
+                        4'd8:    alu32 = (a >> bsh) | (a << (6'd32 - {1'b0, bsh}));        // ROR
+                        4'd9:    alu32 = (b == 32'd0) ? 32'd0 : a;                         // CZERO.EQZ
+                        4'd10:   alu32 = (b != 32'd0) ? 32'd0 : a;                         // CZERO.NEZ
+                        4'd11:   alu32 = (a < b) ? a : b;                                  // MINU
+                        4'd12:   alu32 = (a > b) ? a : b;                                  // MAXU
+                        default: alu32 = 32'd0;
+                    endcase
+                end
+                OP_LUI:  alu32 = {imm[12:0], 19'd0};
+                OP_BITI: begin
+                    case (imm[12:11])
+                        2'b00:   alu32 = a & {21'd0, imm[10:0]};                           // ANDI
+                        2'b01:   alu32 = a | {21'd0, imm[10:0]};                           // ORI
+                        2'b10:   alu32 = a ^ {21'd0, imm[10:0]};                           // XORI
+                        2'b11:   alu32 = (a >> sh) | (a << (6'd32 - {1'b0, sh}));          // RORI
+                        default: alu32 = a;
+                    endcase
+                end
                 default: alu32 = a;
             endcase
         end
@@ -807,11 +859,12 @@ module fmx_df_family #(
             s3_v0 <= s2_v0; s3_op0 <= s2_op0; s3_rd0 <= s2_rd0; s3_imm0 <= s2_imm0; s3_pred0 <= s2_pred0;
             s3_inf_mask  <= s2_inf_mask;
             s3_inf0      <= s2_v0 && (s2_op0 != OP_STORE) && (s2_op0 != OP_BNE);
-            s3_w0_r      <= s2_v0 && (s2_op0 == OP_ADD || s2_op0 == OP_XOR || s2_op0 == OP_ROL || s2_op0 == OP_ADDI);
+            s3_w0_r      <= s2_v0 && (s2_op0 == OP_ADD || s2_op0 == OP_XOR || s2_op0 == OP_ROL || s2_op0 == OP_ADDI ||
+                                      s2_op0 == OP_ALU_EXT || s2_op0 == OP_LUI || s2_op0 == OP_BITI);
             s3_is_div0   <= s2_v0 && (s2_op0 == OP_DIV);
             s3_is_bne0   <= s2_v0 && (s2_op0 == OP_BNE);
             s3_is_store0 <= s2_v0 && (s2_op0 == OP_STORE);
-            s3_to_s4_0   <= s2_v0 && (s2_op0 <= OP_ADDI);
+            s3_to_s4_0   <= s2_v0 && ((s2_op0 <= OP_ADDI) || (s2_op0 >= OP_ALU_EXT));
             s3_is_mul0   <= s2_v0 && (s2_op0 == OP_MUL || s2_op0 == OP_MAC);
             s3_is_mac0   <= (s2_op0 == OP_MAC);
             s3_is_fpu0   <= s2_v0 && (s2_op0 == OP_FADD || s2_op0 == OP_FMUL);
@@ -821,7 +874,8 @@ module fmx_df_family #(
             s3_acc0 <= fwd_val(s2_rd0, rf[s2_rd0]);
 
             s3_v1 <= s2_v1; s3_op1 <= s2_op1; s3_rd1 <= s2_rd1; s3_imm1 <= s2_imm1;
-            s3_w1_r <= s2_v1 && (s2_op1 == OP_ADD || s2_op1 == OP_XOR || s2_op1 == OP_ROL || s2_op1 == OP_ADDI);
+            s3_w1_r <= s2_v1 && (s2_op1 == OP_ADD || s2_op1 == OP_XOR || s2_op1 == OP_ROL || s2_op1 == OP_ADDI ||
+                                 s2_op1 == OP_ALU_EXT || s2_op1 == OP_LUI || s2_op1 == OP_BITI);
             s3_a1 <= fwd_val(s2_rs1_1, rf[s2_rs1_1]);
             s3_b1 <= fwd_val(s2_rs2_1, rf[s2_rs2_1]);
 
@@ -1016,32 +1070,36 @@ module fmx_df_family #(
                     if (fetch_valid0 && f0_ok) begin
                         slot_inst[f0_idx]      <= fetch_inst0;
                         slot_pred[f0_idx]      <= fetch_pred0;
-                        slot_need_rs1[f0_idx]  <= (f0_op != OP_NOP);
+                        slot_need_rs1[f0_idx]  <= (f0_op != OP_NOP) && (f0_op != OP_LUI);
                         slot_need_rs2[f0_idx]  <= (f0_op == OP_ADD) || (f0_op == OP_XOR) || (f0_op == OP_STORE) ||
                                                   (f0_op == OP_MUL) || (f0_op == OP_MAC) || (f0_op == OP_DIV) ||
-                                                  (f0_op == OP_FADD) || (f0_op == OP_FMUL) || (f0_op == OP_BNE);
+                                                  (f0_op == OP_FADD) || (f0_op == OP_FMUL) || (f0_op == OP_BNE) ||
+                                                  (f0_op == OP_ALU_EXT);
                         slot_writes_rd[f0_idx] <= (f0_op != OP_NOP) && (f0_op != OP_STORE) && (f0_op != OP_BNE);
                         slot_is_load[f0_idx]   <= (f0_op == OP_LOAD);
                         slot_is_div[f0_idx]    <= (f0_op == OP_DIV);
                         slot_is_mac[f0_idx]    <= (f0_op == OP_MAC);
-                        slot_need2_1[f0_idx]   <= (f0_op == OP_ADD) || (f0_op == OP_XOR);
+                        slot_need2_1[f0_idx]   <= (f0_op == OP_ADD) || (f0_op == OP_XOR) || (f0_op == OP_ALU_EXT);
                         slot_is_alu1[f0_idx]   <= (f0_op == OP_ADD) || (f0_op == OP_XOR) || (f0_op == OP_ROL) ||
-                                                  (f0_op == OP_ADDI) || (f0_op == OP_NOP);
+                                                  (f0_op == OP_ADDI) || (f0_op == OP_NOP) ||
+                                                  (f0_op == OP_ALU_EXT) || (f0_op == OP_LUI) || (f0_op == OP_BITI);
                     end
                     if (fetch_valid1 && f1_ok) begin
                         slot_inst[f1_idx]      <= fetch_inst1;
                         slot_pred[f1_idx]      <= 1'b0;
-                        slot_need_rs1[f1_idx]  <= (f1_op != OP_NOP);
+                        slot_need_rs1[f1_idx]  <= (f1_op != OP_NOP) && (f1_op != OP_LUI);
                         slot_need_rs2[f1_idx]  <= (f1_op == OP_ADD) || (f1_op == OP_XOR) || (f1_op == OP_STORE) ||
                                                   (f1_op == OP_MUL) || (f1_op == OP_MAC) || (f1_op == OP_DIV) ||
-                                                  (f1_op == OP_FADD) || (f1_op == OP_FMUL) || (f1_op == OP_BNE);
+                                                  (f1_op == OP_FADD) || (f1_op == OP_FMUL) || (f1_op == OP_BNE) ||
+                                                  (f1_op == OP_ALU_EXT);
                         slot_writes_rd[f1_idx] <= (f1_op != OP_NOP) && (f1_op != OP_STORE) && (f1_op != OP_BNE);
                         slot_is_load[f1_idx]   <= (f1_op == OP_LOAD);
                         slot_is_div[f1_idx]    <= (f1_op == OP_DIV);
                         slot_is_mac[f1_idx]    <= (f1_op == OP_MAC);
-                        slot_need2_1[f1_idx]   <= (f1_op == OP_ADD) || (f1_op == OP_XOR);
+                        slot_need2_1[f1_idx]   <= (f1_op == OP_ADD) || (f1_op == OP_XOR) || (f1_op == OP_ALU_EXT);
                         slot_is_alu1[f1_idx]   <= (f1_op == OP_ADD) || (f1_op == OP_XOR) || (f1_op == OP_ROL) ||
-                                                  (f1_op == OP_ADDI) || (f1_op == OP_NOP);
+                                                  (f1_op == OP_ADDI) || (f1_op == OP_NOP) ||
+                                                  (f1_op == OP_ALU_EXT) || (f1_op == OP_LUI) || (f1_op == OP_BITI);
                     end
                 end
             end
