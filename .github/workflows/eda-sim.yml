@@ -41,7 +41,7 @@ jobs:
       - name: Run Python script syntax checks
         run: python3 -m py_compile scripts/*.py tools/*.py
 
-      - name: Run Verilator, Verible & Yosys static signoff on all 3 tiers
+      - name: Run Verilator, Verible & Yosys static signoff on v1 & v2 tiers
         run: |
           sudo apt-get install -y -qq verilator yosys curl tar
           VERIBLE_TAG="v0.0-4080-ga0a8d8eb"
@@ -50,9 +50,11 @@ jobs:
             "https://github.com/chipsalliance/verible/releases/download/${VERIBLE_TAG}/${VERIBLE_TGZ}" \
             -o "/tmp/${VERIBLE_TGZ}"
           tar -xzf "/tmp/${VERIBLE_TGZ}" -C /tmp
-          "/tmp/verible-${VERIBLE_TAG}/bin/verible-verilog-syntax" rtl/fmx_df_family.v formal/fmx_formal.v
+          "/tmp/verible-${VERIBLE_TAG}/bin/verible-verilog-syntax" \
+            rtl/fmx_df_family.v formal/fmx_formal.v \
+            rtl/v2/*.v formal/fmx_v2_epoch_zcmp_formal.v
           for top in fmx_nano fmx_pro fmx_ultra; do
-            echo "=== Static lint & netlist integrity: ${top} ==="
+            echo "=== Static lint & netlist integrity (v1): ${top} ==="
             verilator --lint-only -Wall --top-module "${top}" \
               -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNOPTFLAT -Wno-BLKSEQ -Wno-INITIALDLY -Wno-LATCH \
               -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Wno-VARHIDDEN -Wno-SYNCASYNCNET \
@@ -60,8 +62,25 @@ jobs:
               rtl/fmx_df_family.v
             yosys -q -p "read_verilog rtl/fmx_df_family.v; hierarchy -check -top ${top}; proc; opt_clean; scc -expect 0; check -assert"
           done
-          echo "=== Formal harness elaboration check ==="
+          V2_LEAVES=(
+            rtl/v2/fmx_v2_rvc_dec.v
+            rtl/v2/fmx_v2_alu_bchk.v
+            rtl/v2/fmx_v2_csr_epoch.v
+            rtl/v2/fmx_v2_dsp_fpu.v
+            rtl/v2/fmx_v2_zcmp_fsm.v
+          )
+          for top in fmx_nano_top fmx_pro_top fmx_ultra_top; do
+            echo "=== Static lint & netlist integrity (v2): ${top} ==="
+            verilator --lint-only -Wall --top-module "${top}" \
+              -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNOPTFLAT -Wno-BLKSEQ -Wno-INITIALDLY -Wno-LATCH \
+              -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Wno-VARHIDDEN -Wno-SYNCASYNCNET \
+              -Wno-EOFNEWLINE -Wno-CASEINCOMPLETE -Wno-UNSIGNED -Wno-PINCONNECTEMPTY \
+              "${V2_LEAVES[@]}" "rtl/v2/${top}.v"
+            yosys -q -p "read_verilog ${V2_LEAVES[*]} rtl/v2/${top}.v; hierarchy -check -top ${top}; proc; opt_clean; scc -expect 0; check -assert"
+          done
+          echo "=== Formal harness elaboration check (v1 + v2) ==="
           yosys -q -p "read_verilog -formal rtl/fmx_df_family.v formal/fmx_formal.v; prep -top fmx_formal; async2sync; scc -expect 0; check -assert"
+          yosys -q -p "read_verilog -formal rtl/v2/fmx_v2_alu_bchk.v rtl/v2/fmx_v2_csr_epoch.v rtl/v2/fmx_v2_zcmp_fsm.v formal/fmx_v2_epoch_zcmp_formal.v; prep -top fmx_v2_epoch_zcmp_formal; async2sync; scc -expect 0; check -assert"
 
   formal:
     name: Formal Verification (SymbiYosys BMC + Equivalence)
@@ -86,10 +105,15 @@ jobs:
           tar -xzf "/tmp/${OSS_TGZ}" -C /tmp/oss-cad
           echo "/tmp/oss-cad/oss-cad-suite/bin" >> "$GITHUB_PATH"
 
-      - name: Run SymbiYosys BMC safety proofs on fmx_nano
+      - name: Run SymbiYosys BMC safety proofs on fmx_nano (v1)
         run: |
           mkdir -p out
           sby -f formal/fmx_nano_bmc.sby -d out/formal_bmc | tee out/fmx_nano_bmc.log
+
+      - name: Run SymbiYosys BMC safety proofs on FMX-DF v2 Epoch + Zcmp
+        run: |
+          mkdir -p out
+          sby -f formal/fmx_v2_epoch_zcmp_bmc.sby -d out/formal_v2_bmc | tee out/fmx_v2_epoch_zcmp_bmc.log
 
       - name: Run Yosys sequential formal equivalence check (pre-opt vs post-opt)
         run: |
@@ -117,9 +141,10 @@ jobs:
       - name: Write formal signoff summary
         run: |
           {
-            echo "### Formal Signoff (fmx_nano)"
+            echo "### Formal Signoff (v1 fmx_nano + v2 Epoch/Zcmp)"
             echo '```text'
             tail -n 20 out/fmx_nano_bmc.log
+            tail -n 20 out/fmx_v2_epoch_zcmp_bmc.log
             grep -E "Found [0-9]+ \\\$equiv cells|Equivalence successfully proven|Proved [0-9]+" out/fmx_nano_equiv.log || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
@@ -263,6 +288,83 @@ jobs:
           path: out/
           retention-days: 14
 
+  cpu-v2-sim:
+    name: CPU v2 Sim (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: nano-v2
+            tb: tb_fmx_nano_v2
+            top_rtl: rtl/v2/fmx_nano_top.v
+          - label: pro-v2
+            tb: tb_fmx_pro_v2
+            top_rtl: rtl/v2/fmx_pro_top.v
+          - label: ultra-v2
+            tb: tb_fmx_ultra_v2
+            top_rtl: rtl/v2/fmx_ultra_top.v
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Verilator and Icarus Verilog
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq verilator iverilog
+
+      - name: Run Icarus Verilog & Verilator simulation on CPU v2
+        env:
+          V2_LABEL: ${{ matrix.label }}
+          V2_TB: ${{ matrix.tb }}
+          V2_TOP_RTL: ${{ matrix.top_rtl }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          V2_LEAVES=(
+            rtl/v2/fmx_v2_rvc_dec.v
+            rtl/v2/fmx_v2_alu_bchk.v
+            rtl/v2/fmx_v2_csr_epoch.v
+            rtl/v2/fmx_v2_dsp_fpu.v
+            rtl/v2/fmx_v2_zcmp_fsm.v
+          )
+          echo "=== Icarus Verilog (${V2_LABEL}) ==="
+          iverilog -g2005 -o "out/${V2_TB}.vvp" "${V2_LEAVES[@]}" "${V2_TOP_RTL}" "tb/${V2_TB}.v"
+          vvp "out/${V2_TB}.vvp" | tee "out/${V2_LABEL}_iverilog.log"
+          grep -q "PASS: ${V2_TB}" "out/${V2_LABEL}_iverilog.log"
+          rm -f "out/${V2_TB}.vvp"
+
+          echo "=== Verilator (${V2_LABEL}) ==="
+          verilator --binary --timing \
+            --top-module "${V2_TB}" --timescale 1ns/1ps \
+            -Wno-TIMESCALEMOD -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNOPTFLAT -Wno-BLKSEQ -Wno-INITIALDLY -Wno-LATCH \
+            -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Wno-VARHIDDEN -Wno-SYNCASYNCNET \
+            -Wno-EOFNEWLINE -Wno-CASEINCOMPLETE -Wno-UNSIGNED -Wno-PINCONNECTEMPTY \
+            --Mdir "build_verilator_${V2_LABEL}" \
+            "${V2_LEAVES[@]}" "${V2_TOP_RTL}" "tb/${V2_TB}.v"
+          "./build_verilator_${V2_LABEL}/V${V2_TB}" | tee "out/${V2_LABEL}_verilator.log"
+          grep -q "PASS: ${V2_TB}" "out/${V2_LABEL}_verilator.log"
+
+      - name: Write CPU v2 simulation summary
+        env:
+          V2_LABEL: ${{ matrix.label }}
+        run: |
+          {
+            echo "### CPU v2 Sim: ${V2_LABEL}"
+            echo '```text'
+            cat "out/${V2_LABEL}_iverilog.log"
+            cat "out/${V2_LABEL}_verilator.log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload CPU v2 simulation logs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cpu-v2-sim-${{ matrix.label }}
+          path: out/
+          retention-days: 14
+
   synth:
     name: Synth & STA (${{ matrix.top }})
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_synth }}
@@ -342,9 +444,10 @@ jobs:
           name: synth-${{ matrix.top }}
           path: out/
           retention-days: 14
+
   ci-gate:
     name: CI Gate
-    needs: [static-checks, formal, sim, synth]
+    needs: [static-checks, formal, sim, cpu-v2-sim, synth]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -354,16 +457,21 @@ jobs:
           RES_STATIC: ${{ needs.static-checks.result }}
           RES_FORMAL: ${{ needs.formal.result }}
           RES_SIM: ${{ needs.sim.result }}
+          RES_CPU_V2_SIM: ${{ needs.cpu-v2-sim.result }}
           RES_SYNTH: ${{ needs.synth.result }}
         run: |
           set -euo pipefail
-          echo "static-checks=${RES_STATIC} formal=${RES_FORMAL} sim=${RES_SIM} synth=${RES_SYNTH}"
+          echo "static-checks=${RES_STATIC} formal=${RES_FORMAL} sim=${RES_SIM} cpu-v2-sim=${RES_CPU_V2_SIM} synth=${RES_SYNTH}"
           if [ "${RES_STATIC}" != "success" ]; then
             echo "::error::static-checks failed (${RES_STATIC})"
             exit 1
           fi
           if [ "${RES_SIM}" != "success" ]; then
             echo "::error::sim failed (${RES_SIM})"
+            exit 1
+          fi
+          if [ "${RES_CPU_V2_SIM}" != "success" ]; then
+            echo "::error::cpu-v2-sim failed (${RES_CPU_V2_SIM})"
             exit 1
           fi
           if [ "${RES_FORMAL}" != "success" ] && [ "${RES_FORMAL}" != "skipped" ]; then
