@@ -246,7 +246,7 @@ module fmx_df_family #(
             wire [4:0] rs2_g = slot_inst[g][17:13];
             wire base_ok   = !slot_is_load[g] || !alu_inflight[rs1_g];
             wire unit_ok   = !slot_is_div[g]  || !div_inflight;
-            wire bus_ok    = !slot_is_load[g] || (DEEP_ULTRA_PIPE ? !l1a_v : bus_can_issue);
+            wire bus_ok    = !slot_is_load[g] || (DEEP_ULTRA_PIPE ? (!l1a_v || !l1q_v) : bus_can_issue);
             // Ultra (5-stage): 1-cycle interlock on s2_inf_mask so fwd_val reads 100% registered sources
             wire ex_haz    = DEEP_ULTRA_PIPE && (
                                  (slot_need_rs1[g] && s2_inf_mask[rs1_g]) ||
@@ -795,6 +795,12 @@ module fmx_df_family #(
                     if (fetch_valid0 && f0_ok) slot_valid[f0_idx] <= 1'b1;
                     if (fetch_valid1 && f1_ok) slot_valid[f1_idx] <= 1'b1;
                 end
+            end else begin
+                s2_v0       <= 1'b0;
+                s2_v1       <= 1'b0;
+                s2_inf0     <= 1'b0;
+                s2_is_div0  <= 1'b0;
+                s2_inf_mask <= 32'd0;
             end
 
             // STAGE 2 -> STAGE 3 (pre-decode s2_op0/s2_op1 into 1-bit registered flags)
