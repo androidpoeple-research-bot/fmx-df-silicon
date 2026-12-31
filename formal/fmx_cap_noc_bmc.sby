@@ -1,0 +1,17 @@
+[options]
+mode bmc
+depth 6
+multiclock off
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+read_verilog -formal fmx_cap_noc.v
+read_verilog -formal fmx_cap_noc_formal.v
+prep -top fmx_cap_noc_formal
+async2sync
+
+[files]
+rtl/fmx_cap_noc.v
+formal/fmx_cap_noc_formal.v

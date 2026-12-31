@@ -62,6 +62,18 @@ jobs:
               rtl/fmx_df_family.v
             yosys -q -p "read_verilog rtl/fmx_df_family.v; hierarchy -check -top ${top}; proc; opt_clean; scc -expect 0; check -assert"
           done
+          echo "=== Static lint & netlist integrity: FMX SoC v2 modules ==="
+          for pair in "fmx_cap_noc:rtl/fmx_cap_noc.v" "fmx_g_nano:rtl/fmx_g_nano.v" "fmx_bb_modem:rtl/fmx_bb_modem.v" "fmx_opi_qspi_mem:rtl/fmx_opi_qspi_mem.v"; do
+            top="${pair%%:*}"
+            src="${pair#*:}"
+            echo "=== Static lint & netlist integrity: ${top} ==="
+            verilator --lint-only -Wall --top-module "${top}" \
+              -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNOPTFLAT -Wno-BLKSEQ -Wno-INITIALDLY -Wno-LATCH \
+              -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Wno-VARHIDDEN -Wno-SYNCASYNCNET \
+              -Wno-EOFNEWLINE -Wno-CASEINCOMPLETE -Wno-UNSIGNED -Wno-PINCONNECTEMPTY \
+              "${src}"
+            yosys -q -p "read_verilog ${src}; hierarchy -check -top ${top}; proc; opt_clean; scc -expect 0; check -assert"
+          done
           V2_LEAVES=(
             rtl/v2/fmx_v2_rvc_dec.v
             rtl/v2/fmx_v2_alu_bchk.v
@@ -78,8 +90,9 @@ jobs:
               "${V2_LEAVES[@]}" "rtl/v2/${top}.v"
             yosys -q -p "read_verilog ${V2_LEAVES[*]} rtl/v2/${top}.v; hierarchy -check -top ${top}; proc; opt_clean; scc -expect 0; check -assert"
           done
-          echo "=== Formal harness elaboration check (v1 + v2) ==="
+          echo "=== Formal harness elaboration check (v1 + SoC v2 + CPU v2) ==="
           yosys -q -p "read_verilog -formal rtl/fmx_df_family.v formal/fmx_formal.v; prep -top fmx_formal; async2sync; scc -expect 0; check -assert"
+          yosys -q -p "read_verilog -formal rtl/fmx_cap_noc.v formal/fmx_cap_noc_formal.v; prep -top fmx_cap_noc_formal; async2sync; scc -expect 0; check -assert"
           yosys -q -p "read_verilog -formal rtl/v2/fmx_v2_alu_bchk.v rtl/v2/fmx_v2_csr_epoch.v rtl/v2/fmx_v2_zcmp_fsm.v formal/fmx_v2_epoch_zcmp_formal.v; prep -top fmx_v2_epoch_zcmp_formal; async2sync; scc -expect 0; check -assert"
 
   formal:
@@ -105,10 +118,11 @@ jobs:
           tar -xzf "/tmp/${OSS_TGZ}" -C /tmp/oss-cad
           echo "/tmp/oss-cad/oss-cad-suite/bin" >> "$GITHUB_PATH"
 
-      - name: Run SymbiYosys BMC safety proofs on fmx_nano (v1)
+      - name: Run SymbiYosys BMC safety proofs on fmx_nano (v1) and fmx_cap_noc
         run: |
           mkdir -p out
           sby -f formal/fmx_nano_bmc.sby -d out/formal_bmc | tee out/fmx_nano_bmc.log
+          sby -f formal/fmx_cap_noc_bmc.sby -d out/cap_noc_bmc | tee out/fmx_cap_noc_bmc.log
 
       - name: Run SymbiYosys BMC safety proofs on FMX-DF v2 Epoch + Zcmp
         run: |
@@ -444,10 +458,59 @@ jobs:
           name: synth-${{ matrix.top }}
           path: out/
           retention-days: 14
+  soc-v2-sim:
+    name: SoC v2 Full Sim & Floorplan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Verilator and Icarus Verilog
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq verilator iverilog
+
+      - name: Run full FMX SoC v2 simulations (Icarus Verilog + Verilator)
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          run_tb() {
+            local name="$1"
+            local rtl="$2"
+            local tb="$3"
+            echo "=== Icarus Verilog: ${name} ==="
+            iverilog -g2005 -o "out/${name}.vvp" "${rtl}" "${tb}"
+            vvp "out/${name}.vvp" | tee "out/${name}_iverilog.log"
+            grep -q "PASS: ${name}" "out/${name}_iverilog.log"
+            echo "=== Verilator: ${name} ==="
+            verilator --binary --timing --top-module "${name}" --timescale 1ns/1ps \
+              -Wno-TIMESCALEMOD -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNOPTFLAT -Wno-BLKSEQ -Wno-INITIALDLY -Wno-LATCH \
+              -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Wno-VARHIDDEN -Wno-SYNCASYNCNET \
+              -Wno-EOFNEWLINE -Wno-CASEINCOMPLETE -Wno-UNSIGNED -Wno-PINCONNECTEMPTY \
+              --Mdir "out/obj_${name}" "${rtl}" "${tb}"
+            "./out/obj_${name}/V${name}" | tee "out/${name}_verilator.log"
+            grep -q "PASS: ${name}" "out/${name}_verilator.log"
+          }
+          run_tb tb_fmx_cap_noc rtl/fmx_cap_noc.v tb/tb_fmx_cap_noc.v
+          run_tb tb_fmx_g_nano rtl/fmx_g_nano.v tb/tb_fmx_g_nano.v
+          run_tb tb_fmx_bb_modem rtl/fmx_bb_modem.v tb/tb_fmx_bb_modem.v
+          run_tb tb_fmx_opi_qspi rtl/fmx_opi_qspi_mem.v tb/tb_fmx_opi_qspi.v
+
+      - name: Verify honest 28nm floorplan v2 assertions
+        run: |
+          python3 scripts/gen_soc_floorplan.py | tee out/floorplan_v2.log
+
+      - name: Upload SoC v2 simulation artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: soc-v2-sim
+          path: out/*.log
+          retention-days: 14
 
   ci-gate:
     name: CI Gate
-    needs: [static-checks, formal, sim, cpu-v2-sim, synth]
+    needs: [static-checks, formal, sim, cpu-v2-sim, soc-v2-sim, synth]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -458,10 +521,11 @@ jobs:
           RES_FORMAL: ${{ needs.formal.result }}
           RES_SIM: ${{ needs.sim.result }}
           RES_CPU_V2_SIM: ${{ needs.cpu-v2-sim.result }}
+          RES_SOC_V2: ${{ needs.soc-v2-sim.result }}
           RES_SYNTH: ${{ needs.synth.result }}
         run: |
           set -euo pipefail
-          echo "static-checks=${RES_STATIC} formal=${RES_FORMAL} sim=${RES_SIM} cpu-v2-sim=${RES_CPU_V2_SIM} synth=${RES_SYNTH}"
+          echo "static-checks=${RES_STATIC} formal=${RES_FORMAL} sim=${RES_SIM} cpu-v2-sim=${RES_CPU_V2_SIM} soc-v2-sim=${RES_SOC_V2} synth=${RES_SYNTH}"
           if [ "${RES_STATIC}" != "success" ]; then
             echo "::error::static-checks failed (${RES_STATIC})"
             exit 1
@@ -472,6 +536,10 @@ jobs:
           fi
           if [ "${RES_CPU_V2_SIM}" != "success" ]; then
             echo "::error::cpu-v2-sim failed (${RES_CPU_V2_SIM})"
+            exit 1
+          fi
+          if [ "${RES_SOC_V2}" != "success" ]; then
+            echo "::error::soc-v2-sim failed (${RES_SOC_V2})"
             exit 1
           fi
           if [ "${RES_FORMAL}" != "success" ] && [ "${RES_FORMAL}" != "skipped" ]; then
