@@ -230,7 +230,7 @@ module fmx_df_family #(
             wire base_ok   = (op_g != OP_LOAD) || !alu_inflight[rs1_g];
             wire unit_ok   = (op_g != OP_DIV)  || !div_inflight;
             wire bus_ok    = (op_g != OP_LOAD) || (!bus_req_valid || bus_req_ready);
-            assign slot_ready[g] = slot_valid[g] && !irq_stall && !branch_flush
+            assign slot_ready[g] = slot_valid[g] && !irq_stall
                 && (!need_rs1 || reg_ready[rs1_g])
                 && (!need_rs2 || reg_ready[rs2_g])
                 && (!writes_rd || reg_ready[rd_g])
@@ -353,9 +353,23 @@ module fmx_df_family #(
                         iss1_idx = s[3:0];
                     end
                 end
+                if (!iss1_en) begin
+                    for (s = 0; s < 8; s = s + 1) begin
+                        if (!iss1_en && (s[3:0] != b0_idx) && slot_ready[s] && can_pair(slot_inst[b0_idx], slot_inst[s])) begin
+                            iss1_en  = 1'b1;
+                            iss1_idx = s[3:0];
+                        end
+                    end
+                end
             end else if (b1_en) begin
                 iss0_en  = 1'b1;
                 iss0_idx = b1_idx;
+                for (s = 8; s < 16; s = s + 1) begin
+                    if (!iss1_en && (s[3:0] != b1_idx) && slot_ready[s] && can_pair(slot_inst[b1_idx], slot_inst[s])) begin
+                        iss1_en  = 1'b1;
+                        iss1_idx = s[3:0];
+                    end
+                end
             end
         end else begin
             iss0_en  = t0_en;
@@ -376,6 +390,32 @@ module fmx_df_family #(
     wire [31:0] iss1_inf_bit = iss1_en ? (32'd1 << slot_inst[iss1_idx][27:23]) : 32'd0;
     wire [15:0] early_addr = rf[iss0_inst[22:18]][15:0] + {3'd0, iss0_inst[12:0]};
     wire        early_oob  = iss0_is_ld && (early_addr >= arena_limit);
+
+    // Store-to-Load Forwarding (registered Stage 4 store + 4-entry Write Gate, newest-first)
+    wire        s4_st_valid = s4_v0 && (s4_op0 == OP_STORE) && !s4_oob0;
+    wire        s4_st_hit   = s4_st_valid && (s4_addr0 == early_addr);
+    wire        wg_hit0     = wg_valid[0] && (wg_addr[0] == early_addr);
+    wire        wg_hit1     = wg_valid[1] && (wg_addr[1] == early_addr);
+    wire        wg_hit2     = wg_valid[2] && (wg_addr[2] == early_addr);
+    wire        wg_hit3     = wg_valid[3] && (wg_addr[3] == early_addr);
+    wire        wg_fwd_hit  = s4_st_hit || wg_hit3 || wg_hit2 || wg_hit1 || wg_hit0;
+    wire [31:0] wg_fwd_data = s4_st_hit ? s4_wdata0 :
+                              wg_hit3   ? wg_data[3] :
+                              wg_hit2   ? wg_data[2] :
+                              wg_hit1   ? wg_data[1] :
+                                          wg_data[0];
+
+    wire        s4_l1q_hit     = s4_st_valid && (s4_addr0 == l1q_addr);
+    wire        wg_l1q_hit0    = wg_valid[0] && (wg_addr[0] == l1q_addr);
+    wire        wg_l1q_hit1    = wg_valid[1] && (wg_addr[1] == l1q_addr);
+    wire        wg_l1q_hit2    = wg_valid[2] && (wg_addr[2] == l1q_addr);
+    wire        wg_l1q_hit3    = wg_valid[3] && (wg_addr[3] == l1q_addr);
+    wire        wg_l1q_fwd_hit = s4_l1q_hit || wg_l1q_hit3 || wg_l1q_hit2 || wg_l1q_hit1 || wg_l1q_hit0;
+    wire [31:0] wg_l1q_fwd_data = s4_l1q_hit  ? s4_wdata0 :
+                                  wg_l1q_hit3 ? wg_data[3] :
+                                  wg_l1q_hit2 ? wg_data[2] :
+                                  wg_l1q_hit1 ? wg_data[1] :
+                                                wg_data[0];
 
     // Optional Ultra 4-Line 64B Burst L1 Hit Check (Stage 1B: registered l1q_addr)
     reg        l1_hit;
@@ -453,6 +493,20 @@ module fmx_df_family #(
             for (s = 8; s < 16; s = s + 1) begin
                 if (!slot_valid[s] && !f1_ok) begin f1_ok = 1'b1; f1_idx = s[3:0]; end
             end
+            // Balanced spillover: if one bank is full, allocate the second slot from the other bank
+            if (!f0_ok && f1_ok) begin
+                for (s = 8; s < 16; s = s + 1) begin
+                    if (!slot_valid[s] && (s[3:0] != f1_idx) && !f0_ok) begin
+                        f0_ok = 1'b1; f0_idx = s[3:0];
+                    end
+                end
+            end else if (!f1_ok && f0_ok) begin
+                for (s = 0; s < 8; s = s + 1) begin
+                    if (!slot_valid[s] && (s[3:0] != f0_idx) && !f1_ok) begin
+                        f1_ok = 1'b1; f1_idx = s[3:0];
+                    end
+                end
+            end
         end else begin
             f0_ok  = f0_t_en;
             f0_idx = {1'b0, f0_t_id};
@@ -460,7 +514,7 @@ module fmx_df_family #(
             f1_idx = {1'b0, f1_t_id};
         end
     end
-    assign fetch_ready = f0_ok && f1_ok && !trap_oob && !irq_stall && !branch_flush && !br_mispred;
+    assign fetch_ready = f0_ok && f1_ok && !trap_oob && !irq_stall && !br_mispred;
 
     // =========================================================================
     // STAGE 3: Dual ALU + 1-Cycle ROL + Store Bounds Check
@@ -529,7 +583,8 @@ module fmx_df_family #(
     endfunction
 
     integer k;
-    reg [2:0]  ret_inc;
+    reg [3:0]  ret_inc;
+    reg        wg_draining;
     reg [31:0] next_rem_shift;
     reg [1:0]  fill_way;
 
@@ -575,7 +630,8 @@ module fmx_df_family #(
             div_done_v     <= 1'b0;
             branch_flush   <= 1'b0;
             dma_done       <= 1'b0;
-            ret_inc         = 3'd0;
+            ret_inc         = 4'd0;
+            wg_draining     = wg_valid[0] && bus_st_ready;
 
             // NVIC-lite
             irq_pending <= irq_pending | irq_lines;
@@ -596,7 +652,7 @@ module fmx_df_family #(
 
             // Branch Resolution (Ultra)
             if (br_is_s3) begin
-                ret_inc = ret_inc + 3'd1;
+                ret_inc = ret_inc + 4'd1;
                 br_idx_cnt <= br_idx_cnt + 4'd1;
                 if (br_actual_taken && bht[br_idx_cnt] != 2'b11)       bht[br_idx_cnt] <= bht[br_idx_cnt] + 2'd1;
                 else if (!br_actual_taken && bht[br_idx_cnt] != 2'b00) bht[br_idx_cnt] <= bht[br_idx_cnt] - 2'd1;
@@ -606,15 +662,20 @@ module fmx_df_family #(
                 end
             end
 
-            // STAGE 1B (Ultra): Registered L1 Tag Lookup + Hit Retire / Miss Launch
+            // STAGE 1B (Ultra): Write-Gate Forwarding + Registered L1 Tag Lookup
             if ((ENABLE_L1_DMA != 0) && l1q_v) begin
                 if (l1q_oob) begin
                     trap_oob <= 1'b1;
                     l1q_v    <= 1'b0;
+                end else if (wg_l1q_fwd_hit) begin
+                    rf[l1q_rd]        <= wg_l1q_fwd_data;
+                    reg_ready[l1q_rd] <= 1'b1;
+                    ret_inc = ret_inc + 4'd1;
+                    l1q_v             <= 1'b0;
                 end else if (l1_hit) begin
                     rf[l1q_rd]        <= l1_hit_data;
                     reg_ready[l1q_rd] <= 1'b1;
-                    ret_inc = ret_inc + 3'd1;
+                    ret_inc = ret_inc + 4'd1;
                     l1q_v             <= 1'b0;
                     if (l1q_addr[3:0] >= 4'd8 && l1q_addr[15:4] != pf_last_line) begin
                         pf_last_line   <= l1q_addr[15:4];
@@ -648,6 +709,10 @@ module fmx_df_family #(
                             reg_ready[iss0_inst[27:23]] <= 1'b0;
                         end else if (early_oob) begin
                             trap_oob <= 1'b1;
+                        end else if (wg_fwd_hit) begin
+                            rf[iss0_inst[27:23]]        <= wg_fwd_data;
+                            reg_ready[iss0_inst[27:23]] <= 1'b1;
+                            ret_inc = ret_inc + 4'd1;
                         end else begin
                             bus_req_valid  <= 1'b1;
                             bus_req_addr   <= early_addr;
@@ -819,7 +884,7 @@ module fmx_df_family #(
             end
 
             // STAGE 4: Writeback & Store Write-Commit Gate
-            if (wg_valid[0] && bus_st_ready) begin
+            if (wg_draining) begin
                 bus_st_valid <= 1'b1; bus_st_addr <= wg_addr[0]; bus_st_wdata <= wg_data[0];
                 wg_valid[0] <= wg_valid[1]; wg_addr[0] <= wg_addr[1]; wg_data[0] <= wg_data[1];
                 wg_valid[1] <= wg_valid[2]; wg_addr[1] <= wg_addr[2]; wg_data[1] <= wg_data[2];
@@ -830,25 +895,32 @@ module fmx_df_family #(
             if (s4_v0) begin
                 if (s4_oob0) trap_oob <= 1'b1;
                 else if (s4_op0 == OP_STORE) begin
-                    if (!wg_valid[0])      begin wg_valid[0] <= 1'b1; wg_addr[0] <= s4_addr0; wg_data[0] <= s4_wdata0; end
-                    else if (!wg_valid[1]) begin wg_valid[1] <= 1'b1; wg_addr[1] <= s4_addr0; wg_data[1] <= s4_wdata0; end
-                    else if (!wg_valid[2]) begin wg_valid[2] <= 1'b1; wg_addr[2] <= s4_addr0; wg_data[2] <= s4_wdata0; end
-                    else                   begin wg_valid[3] <= 1'b1; wg_addr[3] <= s4_addr0; wg_data[3] <= s4_wdata0; end
+                    if (wg_draining) begin
+                        if (!wg_valid[1])      begin wg_valid[0] <= 1'b1; wg_addr[0] <= s4_addr0; wg_data[0] <= s4_wdata0; end
+                        else if (!wg_valid[2]) begin wg_valid[1] <= 1'b1; wg_addr[1] <= s4_addr0; wg_data[1] <= s4_wdata0; end
+                        else if (!wg_valid[3]) begin wg_valid[2] <= 1'b1; wg_addr[2] <= s4_addr0; wg_data[2] <= s4_wdata0; end
+                        else                   begin wg_valid[3] <= 1'b1; wg_addr[3] <= s4_addr0; wg_data[3] <= s4_wdata0; end
+                    end else begin
+                        if (!wg_valid[0])      begin wg_valid[0] <= 1'b1; wg_addr[0] <= s4_addr0; wg_data[0] <= s4_wdata0; end
+                        else if (!wg_valid[1]) begin wg_valid[1] <= 1'b1; wg_addr[1] <= s4_addr0; wg_data[1] <= s4_wdata0; end
+                        else if (!wg_valid[2]) begin wg_valid[2] <= 1'b1; wg_addr[2] <= s4_addr0; wg_data[2] <= s4_wdata0; end
+                        else                   begin wg_valid[3] <= 1'b1; wg_addr[3] <= s4_addr0; wg_data[3] <= s4_wdata0; end
+                    end
                     if (ENABLE_L1_DMA != 0) begin
                         for (k = 0; k < 4; k = k + 1)
                             if (l1_valid[k] && l1_tag[k] == s4_addr0[15:4])
                                 l1_data[{k[1:0], s4_addr0[3:0]}] <= s4_wdata0;
                     end
-                    ret_inc = ret_inc + 3'd1;
+                    ret_inc = ret_inc + 4'd1;
                 end else if (s4_op0 != OP_NOP) begin
-                    rf[s4_rd0] <= s4_res0; ret_inc = ret_inc + 3'd1;
+                    rf[s4_rd0] <= s4_res0; ret_inc = ret_inc + 4'd1;
                 end
             end
 
-            if (s4_v1 && s4_op1 != OP_NOP) begin rf[s4_rd1] <= s4_res1; ret_inc = ret_inc + 3'd1; end
-            if ((ENABLE_DSP_FPU != 0) && mul_s3_v)   begin rf[mul_s3_rd]   <= mul_s3_res;   reg_ready[mul_s3_rd]   <= 1'b1; ret_inc = ret_inc + 3'd1; end
-            if ((ENABLE_DSP_FPU != 0) && fpu_s3_v)   begin rf[fpu_s3_rd]   <= fpu_s3_res;   reg_ready[fpu_s3_rd]   <= 1'b1; ret_inc = ret_inc + 3'd1; end
-            if ((ENABLE_DSP_FPU != 0) && div_done_v) begin rf[div_done_rd] <= div_done_res; reg_ready[div_done_rd] <= 1'b1; ret_inc = ret_inc + 3'd1; end
+            if (s4_v1 && s4_op1 != OP_NOP) begin rf[s4_rd1] <= s4_res1; ret_inc = ret_inc + 4'd1; end
+            if ((ENABLE_DSP_FPU != 0) && mul_s3_v)   begin rf[mul_s3_rd]   <= mul_s3_res;   reg_ready[mul_s3_rd]   <= 1'b1; ret_inc = ret_inc + 4'd1; end
+            if ((ENABLE_DSP_FPU != 0) && fpu_s3_v)   begin rf[fpu_s3_rd]   <= fpu_s3_res;   reg_ready[fpu_s3_rd]   <= 1'b1; ret_inc = ret_inc + 4'd1; end
+            if ((ENABLE_DSP_FPU != 0) && div_done_v) begin rf[div_done_rd] <= div_done_res; reg_ready[div_done_rd] <= 1'b1; ret_inc = ret_inc + 4'd1; end
 
             // Load / Burst Fill Response
             if (bus_resp_valid) begin
@@ -869,11 +941,11 @@ module fmx_df_family #(
                 if (!bus_resp_is_dma) begin
                     rf[bus_resp_rd]        <= burst_sel_word;
                     reg_ready[bus_resp_rd] <= 1'b1;
-                    ret_inc = ret_inc + 3'd1;
+                    ret_inc = ret_inc + 4'd1;
                 end
             end
 
-            retired_cnt <= retired_cnt + {29'd0, ret_inc};
+            retired_cnt <= retired_cnt + {28'd0, ret_inc};
         end
     end
 endmodule
