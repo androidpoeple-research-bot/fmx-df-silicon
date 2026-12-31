@@ -412,6 +412,7 @@ module tb_fmx_cap_noc;
         // (a) Full 32-bit reachability across S0/S1/S2/S3 via cap_id translation
         m0_req_valid = 1'b1; m0_req_we = 1'b1; m0_req_cap_id = 4'd0; m0_req_cap_epoch = 16'd0;
         m0_req_offset = 32'h0000_0100; m0_req_tid = 4'd1; m0_req_wdata = 64'h1111_2222_3333_4444;
+        #1;
         if (!s0_req_valid || s0_req_addr != 32'h0000_0100) begin
             $display("FAIL: (a) S0 translation addr=%h valid=%b", s0_req_addr, s0_req_valid);
             err_cnt = err_cnt + 1;
@@ -422,6 +423,7 @@ module tb_fmx_cap_noc;
 
         m0_req_valid = 1'b1; m0_req_we = 1'b1; m0_req_cap_id = 4'd1; m0_req_cap_epoch = 16'd0;
         m0_req_offset = 32'h0002_0000; m0_req_tid = 4'd2;
+        #1;
         if (!s1_req_valid || s1_req_addr != 32'h1002_0000) begin
             $display("FAIL: (a) S1 translation addr=%h valid=%b", s1_req_addr, s1_req_valid);
             err_cnt = err_cnt + 1;
@@ -432,6 +434,7 @@ module tb_fmx_cap_noc;
 
         m0_req_valid = 1'b1; m0_req_we = 1'b1; m0_req_cap_id = 4'd2; m0_req_cap_epoch = 16'd0;
         m0_req_offset = 32'h0000_0020; m0_req_tid = 4'd3;
+        #1;
         if (!s2_req_valid || s2_req_addr != 32'h4000_0020) begin
             $display("FAIL: (a) S2 translation addr=%h valid=%b", s2_req_addr, s2_req_valid);
             err_cnt = err_cnt + 1;
@@ -442,6 +445,7 @@ module tb_fmx_cap_noc;
 
         m0_req_valid = 1'b1; m0_req_we = 1'b1; m0_req_cap_id = 4'd3; m0_req_cap_epoch = 16'd0;
         m0_req_offset = 32'h0008_0010; m0_req_tid = 4'd4;
+        #1;
         if (!s3_req_valid || s3_req_addr != 32'h5008_0010) begin
             $display("FAIL: (a) S3 translation addr=%h valid=%b", s3_req_addr, s3_req_valid);
             err_cnt = err_cnt + 1;
@@ -453,6 +457,7 @@ module tb_fmx_cap_noc;
         // (b) Zero-copy Fermix using(arena) CAP_XFER handoff M0 -> M2 with in-flight drain
         m0_req_valid = 1'b1; m0_req_we = 1'b1; m0_req_cap_id = 4'd0; m0_req_cap_epoch = 16'd0;
         m0_req_offset = 32'h0000_0200; m0_req_tid = 4'd5;
+        #1;
         if (!s0_req_valid) begin $display("FAIL: (b) in-flight req not issued"); err_cnt = err_cnt + 1; end
         tick; m0_req_valid = 1'b0;
 
@@ -462,6 +467,7 @@ module tb_fmx_cap_noc;
         // While draining, new admission on cap 0 must be blocked
         m0_req_valid = 1'b1; m0_req_we = 1'b1; m0_req_cap_id = 4'd0; m0_req_cap_epoch = 16'd0;
         m0_req_offset = 32'h0000_0208; m0_req_tid = 4'd6;
+        #1;
         if (s0_req_valid) begin
             $display("FAIL: (b) admission allowed during transfer_pending drain");
             err_cnt = err_cnt + 1;
@@ -477,12 +483,13 @@ module tb_fmx_cap_noc;
         // (c) Stale-epoch ABA/TOCTOU rejection (M2 tries epoch 0 after XFER bumped to epoch 1)
         m2_req_valid = 1'b1; m2_req_we = 1'b1; m2_req_cap_id = 4'd0; m2_req_cap_epoch = 16'd0;
         m2_req_offset = 32'h0000_0200; m2_req_tid = 4'd7;
+        #1;
         if (s0_req_valid) begin
             $display("FAIL: (c) stale epoch reached slave");
             err_cnt = err_cnt + 1;
         end
         tick; m2_req_valid = 1'b0;
-        tick; tick;
+        tick;
         if (!m2_resp_valid || (m2_resp_status != ERR_CAP_EPOCH)) begin
             $display("FAIL: (c) expected ERR_CAP_EPOCH got valid=%b stat=%0d", m2_resp_valid, m2_resp_status);
             err_cnt = err_cnt + 1;
@@ -492,6 +499,7 @@ module tb_fmx_cap_noc;
         // M2 with fresh epoch 1 succeeds as new owner
         m2_req_valid = 1'b1; m2_req_we = 1'b1; m2_req_cap_id = 4'd0; m2_req_cap_epoch = 16'd1;
         m2_req_offset = 32'h0000_0200; m2_req_tid = 4'd8;
+        #1;
         if (!s0_req_valid) begin
             $display("FAIL: (b) M2 fresh epoch 1 blocked");
             err_cnt = err_cnt + 1;
@@ -504,6 +512,7 @@ module tb_fmx_cap_noc;
         // Unowned write: M0 tries to write cap 0 now owned by M2 (using fresh epoch 1)
         m0_req_valid = 1'b1; m0_req_we = 1'b1; m0_req_cap_id = 4'd0; m0_req_cap_epoch = 16'd1;
         m0_req_offset = 32'h0000_0000; m0_req_tid = 4'd9;
+        #1;
         if (s0_req_valid) begin
             $display("FAIL: (d) unowned write asserted s0_req_valid");
             err_cnt = err_cnt + 1;
@@ -514,6 +523,7 @@ module tb_fmx_cap_noc;
         // OOB write: M0 writes past limit of cap 1
         m0_req_valid = 1'b1; m0_req_we = 1'b1; m0_req_cap_id = 4'd1; m0_req_cap_epoch = 16'd0;
         m0_req_offset = 32'h0010_0000; m0_req_tid = 4'd10;
+        #1;
         if (s1_req_valid) begin
             $display("FAIL: (d) OOB write asserted s1_req_valid");
             err_cnt = err_cnt + 1;
@@ -572,12 +582,13 @@ module tb_fmx_cap_noc;
         // Verify reuse blocked while scrub lock is active
         m1_req_valid = 1'b1; m1_req_we = 1'b1; m1_req_cap_id = 4'd4; m1_req_cap_epoch = 16'd0;
         m1_req_offset = 32'h0000_0000; m1_req_tid = 4'd13;
+        #1;
         if (s0_req_valid) begin
             $display("FAIL: (f) scrub-locked cap reached slave");
             err_cnt = err_cnt + 1;
         end
         tick; m1_req_valid = 1'b0;
-        tick; tick;
+        tick;
         if (!m1_resp_valid || (m1_resp_status != ERR_CAP_SCRUB)) begin
             $display("FAIL: (f) expected ERR_CAP_SCRUB got valid=%b stat=%0d", m1_resp_valid, m1_resp_status);
             err_cnt = err_cnt + 1;
@@ -593,6 +604,7 @@ module tb_fmx_cap_noc;
         m0_req_valid = 1'b1; m0_req_we = 1'b1; m0_req_cap_id = 4'd1; m0_req_cap_epoch = 16'd0;
         m0_req_offset = 32'h0000_0000; m0_req_burst_len = 3'd7; // 8 beats x 8B = 64B
         m0_req_tid = 4'd14;
+        #1;
         if (!s1_req_valid || (s1_req_burst_len != 3'd7)) begin
             $display("FAIL: (g) 64B burst rejected valid=%b len=%0d", s1_req_valid, s1_req_burst_len);
             err_cnt = err_cnt + 1;

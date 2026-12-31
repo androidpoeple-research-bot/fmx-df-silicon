@@ -95,7 +95,10 @@ module fmx_opi_qspi_mem #(
     // Behavioral/Synthesizable Backing Arrays for Standalone XIP/PSRAM Model
     // -------------------------------------------------------------------------
     reg [31:0] psram_mem [0:PSRAM_WORDS-1];
+    // Read-only XIP Flash backing array (preloaded by testbench / firmware image)
+    /* verilator lint_off UNDRIVEN */
     reg [31:0] qspi_mem  [0:QSPI_WORDS-1];
+    /* verilator lint_on UNDRIVEN */
 
     // -------------------------------------------------------------------------
     // Internal Registers

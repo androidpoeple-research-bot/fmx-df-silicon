@@ -213,7 +213,7 @@ module fmx_cap_noc #(
     localparam [2:0] ERR_SLAVE              = 3'd6;
     localparam [2:0] ERR_CAP_SCRUB          = 3'd7;
 
-    localparam [DATA_W-1:0] FAULT_MAGIC     = {{(DATA_W-32){1'b0}}, 32'hDEAD_FA11};
+    localparam [DATA_W-1:0] FAULT_MAGIC     = 32'hDEAD_FA11;
 
     // -------------------------------------------------------------------------
     // Helper Functions (pure Verilog-2005)

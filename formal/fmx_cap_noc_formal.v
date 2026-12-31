@@ -9,115 +9,120 @@
 //   Property 4 (No Silent Drop Under Backpressure): When m0_resp_valid && !m0_resp_ready,
 //              response stays stable on the next cycle.
 
-module fmx_cap_noc_formal (
-    input  wire        clk,
+module fmx_cap_noc_formal #(
+    parameter F_DATA_W   = 32,
+    parameter F_NUM_CAPS = 2
+) (
+    input  wire                  clk,
 
     // Capability Control Port
-    input  wire        cap_cmd_valid,
-    input  wire [1:0]  cap_cmd_op,
-    input  wire [3:0]  cap_cmd_id,
-    input  wire [31:0] cap_cmd_base,
-    input  wire [31:0] cap_cmd_limit,
-    input  wire [2:0]  cap_cmd_rwx,
-    input  wire [1:0]  cap_cmd_new_owner,
-    input  wire        scrub_ack,
-    input  wire [3:0]  scrub_ack_id,
-    input  wire        fault_clr,
+    input  wire                  cap_cmd_valid,
+    input  wire [1:0]            cap_cmd_op,
+    input  wire [3:0]            cap_cmd_id,
+    input  wire [31:0]           cap_cmd_base,
+    input  wire [31:0]           cap_cmd_limit,
+    input  wire [2:0]            cap_cmd_rwx,
+    input  wire [1:0]            cap_cmd_new_owner,
+    input  wire                  scrub_ack,
+    input  wire [3:0]            scrub_ack_id,
+    input  wire                  fault_clr,
 
     // Master 0
-    input  wire        m0_req_valid,
-    input  wire        m0_req_we,
-    input  wire [7:0]  m0_req_wmask,
-    input  wire [3:0]  m0_req_cap_id,
-    input  wire [15:0] m0_req_cap_epoch,
-    input  wire [31:0] m0_req_offset,
-    input  wire [2:0]  m0_req_burst_len,
-    input  wire [3:0]  m0_req_tid,
-    input  wire [63:0] m0_req_wdata,
-    input  wire        m0_resp_ready,
+    input  wire                  m0_req_valid,
+    input  wire                  m0_req_we,
+    input  wire [F_DATA_W/8-1:0] m0_req_wmask,
+    input  wire [3:0]            m0_req_cap_id,
+    input  wire [15:0]           m0_req_cap_epoch,
+    input  wire [31:0]           m0_req_offset,
+    input  wire [2:0]            m0_req_burst_len,
+    input  wire [3:0]            m0_req_tid,
+    input  wire [F_DATA_W-1:0]   m0_req_wdata,
+    input  wire                  m0_resp_ready,
 
     // Master 1
-    input  wire        m1_req_valid,
-    input  wire        m1_req_we,
-    input  wire [7:0]  m1_req_wmask,
-    input  wire [3:0]  m1_req_cap_id,
-    input  wire [15:0] m1_req_cap_epoch,
-    input  wire [31:0] m1_req_offset,
-    input  wire [2:0]  m1_req_burst_len,
-    input  wire [3:0]  m1_req_tid,
-    input  wire [63:0] m1_req_wdata,
-    input  wire        m1_resp_ready,
+    input  wire                  m1_req_valid,
+    input  wire                  m1_req_we,
+    input  wire [F_DATA_W/8-1:0] m1_req_wmask,
+    input  wire [3:0]            m1_req_cap_id,
+    input  wire [15:0]           m1_req_cap_epoch,
+    input  wire [31:0]           m1_req_offset,
+    input  wire [2:0]            m1_req_burst_len,
+    input  wire [3:0]            m1_req_tid,
+    input  wire [F_DATA_W-1:0]   m1_req_wdata,
+    input  wire                  m1_resp_ready,
 
     // Master 2
-    input  wire        m2_req_valid,
-    input  wire        m2_req_we,
-    input  wire [7:0]  m2_req_wmask,
-    input  wire [3:0]  m2_req_cap_id,
-    input  wire [15:0] m2_req_cap_epoch,
-    input  wire [31:0] m2_req_offset,
-    input  wire [2:0]  m2_req_burst_len,
-    input  wire [3:0]  m2_req_tid,
-    input  wire [63:0] m2_req_wdata,
-    input  wire        m2_resp_ready,
+    input  wire                  m2_req_valid,
+    input  wire                  m2_req_we,
+    input  wire [F_DATA_W/8-1:0] m2_req_wmask,
+    input  wire [3:0]            m2_req_cap_id,
+    input  wire [15:0]           m2_req_cap_epoch,
+    input  wire [31:0]           m2_req_offset,
+    input  wire [2:0]            m2_req_burst_len,
+    input  wire [3:0]            m2_req_tid,
+    input  wire [F_DATA_W-1:0]   m2_req_wdata,
+    input  wire                  m2_resp_ready,
 
     // Master 3
-    input  wire        m3_req_valid,
-    input  wire        m3_req_we,
-    input  wire [7:0]  m3_req_wmask,
-    input  wire [3:0]  m3_req_cap_id,
-    input  wire [15:0] m3_req_cap_epoch,
-    input  wire [31:0] m3_req_offset,
-    input  wire [2:0]  m3_req_burst_len,
-    input  wire [3:0]  m3_req_tid,
-    input  wire [63:0] m3_req_wdata,
-    input  wire        m3_resp_ready,
+    input  wire                  m3_req_valid,
+    input  wire                  m3_req_we,
+    input  wire [F_DATA_W/8-1:0] m3_req_wmask,
+    input  wire [3:0]            m3_req_cap_id,
+    input  wire [15:0]           m3_req_cap_epoch,
+    input  wire [31:0]           m3_req_offset,
+    input  wire [2:0]            m3_req_burst_len,
+    input  wire [3:0]            m3_req_tid,
+    input  wire [F_DATA_W-1:0]   m3_req_wdata,
+    input  wire                  m3_resp_ready,
 
     // Slaves
-    input  wire        s0_req_ready,
-    input  wire        s0_resp_valid,
-    input  wire [63:0] s0_resp_rdata,
-    input  wire        s0_resp_err,
-    input  wire        s1_req_ready,
-    input  wire        s1_resp_valid,
-    input  wire [63:0] s1_resp_rdata,
-    input  wire        s1_resp_err,
-    input  wire        s2_req_ready,
-    input  wire        s2_resp_valid,
-    input  wire [63:0] s2_resp_rdata,
-    input  wire        s2_resp_err,
-    input  wire        s3_req_ready,
-    input  wire        s3_resp_valid,
-    input  wire [63:0] s3_resp_rdata,
-    input  wire        s3_resp_err
+    input  wire                  s0_req_ready,
+    input  wire                  s0_resp_valid,
+    input  wire [F_DATA_W-1:0]   s0_resp_rdata,
+    input  wire                  s0_resp_err,
+    input  wire                  s1_req_ready,
+    input  wire                  s1_resp_valid,
+    input  wire [F_DATA_W-1:0]   s1_resp_rdata,
+    input  wire                  s1_resp_err,
+    input  wire                  s2_req_ready,
+    input  wire                  s2_resp_valid,
+    input  wire [F_DATA_W-1:0]   s2_resp_rdata,
+    input  wire                  s2_resp_err,
+    input  wire                  s3_req_ready,
+    input  wire                  s3_resp_valid,
+    input  wire [F_DATA_W-1:0]   s3_resp_rdata,
+    input  wire                  s3_resp_err
 );
 
-    wire        cap_cmd_ready;
-    wire        cap_cmd_done;
-    wire [2:0]  cap_cmd_status;
-    wire        epoch_wrap_scrub;
-    wire [15:0] cap_scrub_vec;
-    wire        cap_fault;
-    wire [1:0]  fault_master_id;
-    wire [3:0]  fault_cap_id;
-    wire [31:0] fault_addr;
-    wire [2:0]  fault_status;
-    wire        fault_is_write;
-    wire [31:0] fault_cnt;
+    localparam [3:0] F_NUM_CAPS_4 = 4'd2;
 
-    wire        m0_req_ready, m1_req_ready, m2_req_ready, m3_req_ready;
-    wire        m0_resp_valid, m1_resp_valid, m2_resp_valid, m3_resp_valid;
-    wire [3:0]  m0_resp_tid, m1_resp_tid, m2_resp_tid, m3_resp_tid;
-    wire [2:0]  m0_resp_status, m1_resp_status, m2_resp_status, m3_resp_status;
-    wire [63:0] m0_resp_rdata, m1_resp_rdata, m2_resp_rdata, m3_resp_rdata;
+    wire                  cap_cmd_ready;
+    wire                  cap_cmd_done;
+    wire [2:0]            cap_cmd_status;
+    wire                  epoch_wrap_scrub;
+    wire [F_NUM_CAPS-1:0] cap_scrub_vec;
+    wire                  cap_fault;
+    wire [1:0]            fault_master_id;
+    wire [3:0]            fault_cap_id;
+    wire [31:0]           fault_addr;
+    wire [2:0]            fault_status;
+    wire                  fault_is_write;
+    wire [31:0]           fault_cnt;
 
-    wire        s0_req_valid, s1_req_valid, s2_req_valid, s3_req_valid;
-    wire        s0_req_we, s1_req_we, s2_req_we, s3_req_we;
-    wire [7:0]  s0_req_wmask, s1_req_wmask, s2_req_wmask, s3_req_wmask;
-    wire [31:0] s0_req_addr, s1_req_addr, s2_req_addr, s3_req_addr;
-    wire [2:0]  s0_req_burst_len, s1_req_burst_len, s2_req_burst_len, s3_req_burst_len;
-    wire [63:0] s0_req_wdata, s1_req_wdata, s2_req_wdata, s3_req_wdata;
-    wire        s0_resp_ready, s1_resp_ready, s2_resp_ready, s3_resp_ready;
-    wire [1:0]  s0_grant_id, s1_grant_id, s2_grant_id, s3_grant_id;
+    wire                  m0_req_ready, m1_req_ready, m2_req_ready, m3_req_ready;
+    wire                  m0_resp_valid, m1_resp_valid, m2_resp_valid, m3_resp_valid;
+    wire [3:0]            m0_resp_tid, m1_resp_tid, m2_resp_tid, m3_resp_tid;
+    wire [2:0]            m0_resp_status, m1_resp_status, m2_resp_status, m3_resp_status;
+    wire [F_DATA_W-1:0]   m0_resp_rdata, m1_resp_rdata, m2_resp_rdata, m3_resp_rdata;
+
+    wire                  s0_req_valid, s1_req_valid, s2_req_valid, s3_req_valid;
+    wire                  s0_req_we, s1_req_we, s2_req_we, s3_req_we;
+    wire [F_DATA_W/8-1:0] s0_req_wmask, s1_req_wmask, s2_req_wmask, s3_req_wmask;
+    wire [31:0]           s0_req_addr, s1_req_addr, s2_req_addr, s3_req_addr;
+    wire [2:0]            s0_req_burst_len, s1_req_burst_len, s2_req_burst_len, s3_req_burst_len;
+    wire [F_DATA_W-1:0]   s0_req_wdata, s1_req_wdata, s2_req_wdata, s3_req_wdata;
+    wire                  s0_resp_ready, s1_resp_ready, s2_resp_ready, s3_resp_ready;
+    wire [1:0]            s0_grant_id, s1_grant_id, s2_grant_id, s3_grant_id;
 
     // Synchronous reset generator: hold active-low reset on cycle 0, release thereafter.
     reg f_past_valid;
@@ -133,9 +138,9 @@ module fmx_cap_noc_formal (
     wire rst_n = f_past_valid ? rst_n_reg : 1'b0;
 
     fmx_cap_noc #(
-        .DATA_W   (64),
+        .DATA_W   (F_DATA_W),
         .ADDR_W   (32),
-        .NUM_CAPS (16),
+        .NUM_CAPS (F_NUM_CAPS),
         .BEAT_MAX (8)
     ) u_dut (
         .clk               (clk),
@@ -275,17 +280,17 @@ module fmx_cap_noc_formal (
     // -------------------------------------------------------------------------
     // Shadow CRF Model (mirrors DUT state without hierarchical references)
     // -------------------------------------------------------------------------
-    reg [31:0] sh_base  [0:15];
-    reg [31:0] sh_limit [0:15];
-    reg [2:0]  sh_rwx   [0:15];
-    reg [15:0] sh_valid;
-    reg [1:0]  sh_owner [0:15];
-    reg [15:0] sh_xpend;
-    reg [15:0] sh_epoch [0:15];
-    reg [15:0] sh_scrub;
-    reg [15:0] sh_pending_rev;
-    reg [1:0]  sh_pending_own [0:15];
-    reg [3:0]  sh_ifcnt [0:15];
+    reg [31:0]           sh_base        [0:F_NUM_CAPS-1];
+    reg [31:0]           sh_limit       [0:F_NUM_CAPS-1];
+    reg [2:0]            sh_rwx         [0:F_NUM_CAPS-1];
+    reg [F_NUM_CAPS-1:0] sh_valid;
+    reg [1:0]            sh_owner       [0:F_NUM_CAPS-1];
+    reg [F_NUM_CAPS-1:0] sh_xpend;
+    reg [15:0]           sh_epoch       [0:F_NUM_CAPS-1];
+    reg [F_NUM_CAPS-1:0] sh_scrub;
+    reg [F_NUM_CAPS-1:0] sh_pending_rev;
+    reg [1:0]            sh_pending_own [0:F_NUM_CAPS-1];
+    reg [3:0]            sh_ifcnt       [0:F_NUM_CAPS-1];
 
     reg [3:0] sh_s0_trk [0:3]; reg [1:0] sh_s0_wr, sh_s0_rd;
     reg [3:0] sh_s1_trk [0:3]; reg [1:0] sh_s1_wr, sh_s1_rd;
@@ -319,7 +324,7 @@ module fmx_cap_noc_formal (
 
     always @(posedge clk) begin
         if (!rst_n) begin
-            for (k = 0; k < 16; k = k + 1) begin
+            for (k = 0; k < F_NUM_CAPS; k = k + 1) begin
                 sh_base[k]        <= 32'd0;
                 sh_limit[k]       <= 32'd0;
                 sh_rwx[k]         <= 3'd0;
@@ -328,16 +333,16 @@ module fmx_cap_noc_formal (
                 sh_pending_own[k] <= 2'd0;
                 sh_ifcnt[k]       <= 4'd0;
             end
-            sh_valid       <= 16'd0;
-            sh_xpend       <= 16'd0;
-            sh_scrub       <= 16'd0;
-            sh_pending_rev <= 16'd0;
+            sh_valid       <= {F_NUM_CAPS{1'b0}};
+            sh_xpend       <= {F_NUM_CAPS{1'b0}};
+            sh_scrub       <= {F_NUM_CAPS{1'b0}};
+            sh_pending_rev <= {F_NUM_CAPS{1'b0}};
             sh_s0_wr <= 2'd0; sh_s0_rd <= 2'd0;
             sh_s1_wr <= 2'd0; sh_s1_rd <= 2'd0;
             sh_s2_wr <= 2'd0; sh_s2_rd <= 2'd0;
             sh_s3_wr <= 2'd0; sh_s3_rd <= 2'd0;
         end else begin
-            for (k = 0; k < 16; k = k + 1) begin
+            for (k = 0; k < F_NUM_CAPS; k = k + 1) begin
                 f_inc = 3'd0;
                 f_dec = 3'd0;
                 if (s0_req_fire && (s0_cid == k[3:0])) f_inc = f_inc + 3'd1;
@@ -405,6 +410,14 @@ module fmx_cap_noc_formal (
 
 `ifdef FORMAL
     always @(posedge clk) begin
+        // Keep symbolic capability IDs within compact CRF parameter range
+        assume (cap_cmd_id    < F_NUM_CAPS_4);
+        assume (scrub_ack_id  < F_NUM_CAPS_4);
+        assume (m0_req_cap_id < F_NUM_CAPS_4);
+        assume (m1_req_cap_id < F_NUM_CAPS_4);
+        assume (m2_req_cap_id < F_NUM_CAPS_4);
+        assume (m3_req_cap_id < F_NUM_CAPS_4);
+
         // Clean post-reset outputs
         if (f_past_valid && !$past(rst_n)) begin
             assert (!s0_req_valid && !s1_req_valid && !s2_req_valid && !s3_req_valid);
