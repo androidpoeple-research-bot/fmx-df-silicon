@@ -412,7 +412,7 @@ module tb_fmx_nano_v2;
         expect_eq(u_dut.rf[13], 32'h0000_FF85,  "LHU x13");
         expect_eq(u_dut.rf[14], 32'h1234_5000,  "LW x14");
         expect_eq(u_dut.rf[15], 32'hFFFF_FF8A,  "RVC C.ADDI/C.SW/C.LW");
-        expect_eq(u_dut.rf[20], 32'd0,          "FMX.BCHK pass");
+        expect_eq(u_dut.rf[20], 32'd3,          "FMX.BCHK pass (rd = rs1)");
         expect_eq(u_dut.rf[21], 32'd7,          "FMX.BCHKR pass res");
 
         // Check trap mcause=0x18 saved at 0x420

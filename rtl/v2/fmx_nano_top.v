@@ -631,7 +631,7 @@ module fmx_nano_top #(
                                     ex_trap_val   = op_rs1;
                                 end else begin
                                     ex_rf_we  = (dec_rd != 5'd0);
-                                    ex_wb_val = 32'd0;
+                                    ex_wb_val = op_rs1;
                                 end
                             end
                             F3_FMX_BCHKR: begin
