@@ -202,7 +202,7 @@ module fmx_nano_top #(
     wire [31:0] csr_rdata_epoch;
     reg  [3:0]  mcap_id_q;
     wire        csr_wr_en_epoch = csr_wr_en_commit && (csr_addr_mux != CSR_MCAP_ID);
-    wire [31:0] csr_rdata       = (csr_addr_mux == CSR_MCAP_ID) ? {28'd0, mcap_id_q} : csr_rdata_epoch;
+    assign      csr_rdata       = (csr_addr_mux == CSR_MCAP_ID) ? {28'd0, mcap_id_q} : csr_rdata_epoch;
 
     fmx_v2_csr_epoch u_csr_epoch (
         .clk           (clk),
