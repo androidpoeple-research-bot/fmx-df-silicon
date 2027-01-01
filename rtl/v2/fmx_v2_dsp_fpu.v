@@ -1,6 +1,8 @@
 `timescale 1ns/1ps
 // FMX-DF CPU Family v2 — M-Extension + custom-1 DSP + Real IEEE-754 binary32 FPU
-// Strict Verilog-2005 (zero SystemVerilog constructs)
+// 2-stage pipelined MUL/DSP/FPU (shared 4x17x17 partial-product array + split FADD/FMUL)
+// + 32-cycle iterative restoring divider.
+// Strict Verilog-2005 (zero SystemVerilog constructs, zero inferred latches).
 module fmx_v2_dsp_fpu (
     input  wire        clk,
     input  wire        rst_n,
@@ -36,12 +38,46 @@ module fmx_v2_dsp_fpu (
     localparam [31:0] QNAN_F32 = 32'h7FC0_0000;
 
     // -------------------------------------------------------------------------
-    // Combinational integer multiply & custom-1 DSP helpers
+    // Stage 1: Shared 4x 17x17 Partial Products (MUL/MULH/MULHU/MACQ31/FMUL_S)
     // -------------------------------------------------------------------------
-    wire signed [63:0] mul_ss = $signed(rs1) * $signed(rs2);
-    wire        [63:0] mul_uu = rs1 * rs2;
+    wire        fa_sign_a     = rs1[31];
+    wire [7:0]  fa_exp_a      = rs1[30:23];
+    wire [22:0] fa_frac_a     = rs1[22:0];
 
-    // Saturating 32-bit signed add/sub
+    wire        fa_sign_b_raw = rs2[31];
+    wire        fa_sign_b     = (op_sel == OP_FSUB_S) ? ~fa_sign_b_raw : fa_sign_b_raw;
+    wire [7:0]  fa_exp_b      = rs2[30:23];
+    wire [22:0] fa_frac_b     = rs2[22:0];
+
+    wire fa_nan_a  = (fa_exp_a == 8'hFF) && (fa_frac_a != 23'd0);
+    wire fa_snan_a = fa_nan_a && !fa_frac_a[22];
+    wire fa_inf_a  = (fa_exp_a == 8'hFF) && (fa_frac_a == 23'd0);
+    wire fa_zero_a = (fa_exp_a == 8'd0);
+
+    wire fa_nan_b  = (fa_exp_b == 8'hFF) && (fa_frac_b != 23'd0);
+    wire fa_snan_b = fa_nan_b && !fa_frac_b[22];
+    wire fa_inf_b  = (fa_exp_b == 8'hFF) && (fa_frac_b == 23'd0);
+    wire fa_zero_b = (fa_exp_b == 8'd0);
+
+    wire is_fmul_op   = (op_sel == OP_FMUL_S);
+    wire mul_unsigned = is_fmul_op || (op_sel == OP_MULHU);
+
+    wire [15:0] mul_a_lo_u = is_fmul_op ? fa_frac_a[15:0]               : rs1[15:0];
+    wire [15:0] mul_b_lo_u = is_fmul_op ? fa_frac_b[15:0]               : rs2[15:0];
+    wire [15:0] mul_a_hi_u = is_fmul_op ? {8'd0, 1'b1, fa_frac_a[22:16]} : rs1[31:16];
+    wire [15:0] mul_b_hi_u = is_fmul_op ? {8'd0, 1'b1, fa_frac_b[22:16]} : rs2[31:16];
+
+    wire signed [16:0] mul_a_lo = {1'b0, mul_a_lo_u};
+    wire signed [16:0] mul_b_lo = {1'b0, mul_b_lo_u};
+    wire signed [16:0] mul_a_hi = mul_unsigned ? {1'b0, mul_a_hi_u} : {mul_a_hi_u[15], mul_a_hi_u};
+    wire signed [16:0] mul_b_hi = mul_unsigned ? {1'b0, mul_b_hi_u} : {mul_b_hi_u[15], mul_b_hi_u};
+
+    wire signed [33:0] pp_ll = mul_a_lo * mul_b_lo;
+    wire signed [33:0] pp_lh = mul_a_lo * mul_b_hi;
+    wire signed [33:0] pp_hl = mul_a_hi * mul_b_lo;
+    wire signed [33:0] pp_hh = mul_a_hi * mul_b_hi;
+
+    // Stage 1: Saturating 32-bit signed add/sub
     wire signed [32:0] qadd_ext = $signed({rs1[31], rs1}) + $signed({rs2[31], rs2});
     wire        [31:0] qadd_res = (qadd_ext > 33'sh0_7FFF_FFFF) ? 32'h7FFF_FFFF :
                                   (qadd_ext < -33'sh0_8000_0000) ? 32'h8000_0000 :
@@ -52,43 +88,186 @@ module fmx_v2_dsp_fpu (
                                   (qsub_ext < -33'sh0_8000_0000) ? 32'h8000_0000 :
                                   qsub_ext[31:0];
 
-    // Q1.31 saturating MAC: (-1 * -1) saturates to 0x7FFF_FFFF
-    wire        [31:0] q31_prod = (rs1 == 32'h8000_0000 && rs2 == 32'h8000_0000)
-                                  ? 32'h7FFF_FFFF : mul_ss[62:31];
-    wire signed [32:0] macq_ext = $signed({acc_in[31], acc_in}) + $signed({q31_prod[31], q31_prod});
-    wire        [31:0] macq_res = (macq_ext > 33'sh0_7FFF_FFFF) ? 32'h7FFF_FFFF :
-                                  (macq_ext < -33'sh0_8000_0000) ? 32'h8000_0000 :
-                                  macq_ext[31:0];
-
-    // DOT4S8: 4-lane signed int8 dot product + acc_in
-    wire signed [15:0] d0 = $signed(rs1[7:0])   * $signed(rs2[7:0]);
-    wire signed [15:0] d1 = $signed(rs1[15:8])  * $signed(rs2[15:8]);
-    wire signed [15:0] d2 = $signed(rs1[23:16]) * $signed(rs2[23:16]);
-    wire signed [15:0] d3 = $signed(rs1[31:24]) * $signed(rs2[31:24]);
-    wire signed [31:0] dot4_sum = $signed(acc_in) + {{16{d0[15]}}, d0} + {{16{d1[15]}}, d1}
-                                                  + {{16{d2[15]}}, d2} + {{16{d3[15]}}, d3};
+    // Stage 1: DOT4S8 4x 8x8 signed products
+    wire signed [15:0] d0_s1 = $signed(rs1[7:0])   * $signed(rs2[7:0]);
+    wire signed [15:0] d1_s1 = $signed(rs1[15:8])  * $signed(rs2[15:8]);
+    wire signed [15:0] d2_s1 = $signed(rs1[23:16]) * $signed(rs2[23:16]);
+    wire signed [15:0] d3_s1 = $signed(rs1[31:24]) * $signed(rs2[31:24]);
 
     // -------------------------------------------------------------------------
-    // Combinational IEEE-754 binary32 FADD_S / FSUB_S (full 24-bit LZC + RNE)
+    // Stage 1: IEEE-754 binary32 FADD_S / FSUB_S (Order, Align, Add/Sub)
     // -------------------------------------------------------------------------
-    wire        fa_sign_a = rs1[31];
-    wire [7:0]  fa_exp_a  = rs1[30:23];
-    wire [22:0] fa_frac_a = rs1[22:0];
+    reg        fa_s1_special;
+    reg [31:0] fa_s1_special_res;
+    reg [4:0]  fa_s1_special_flags;
+    reg        fa_s1_big_sign;
+    reg [7:0]  fa_s1_big_exp;
+    reg [27:0] fa_s1_raw_sum;
 
-    wire        fa_sign_b_raw = rs2[31];
-    wire        fa_sign_b = (op_sel == OP_FSUB_S) ? ~fa_sign_b_raw : fa_sign_b_raw;
-    wire [7:0]  fa_exp_b  = rs2[30:23];
-    wire [22:0] fa_frac_b = rs2[22:0];
+    reg        fa_sml_sign;
+    reg [7:0]  fa_ediff;
+    reg [26:0] fa_big_sig, fa_sml_sig, fa_sml_aligned;
+    reg        fa_sticky_shift;
+    reg [26:0] fa_shifted_out_mask;
 
-    wire fa_nan_a  = (fa_exp_a == 8'hFF) && (fa_frac_a != 23'd0);
-    wire fa_snan_a = fa_nan_a && !fa_frac_a[22];
-    wire fa_inf_a  = (fa_exp_a == 8'hFF) && (fa_frac_a == 23'd0);
-    wire fa_zero_a = (fa_exp_a == 8'd0);  // Treat subnormals cleanly as zero
+    always @(*) begin
+        fa_s1_special       = 1'b0;
+        fa_s1_special_res   = 32'd0;
+        fa_s1_special_flags = 5'd0;
+        fa_s1_big_sign      = 1'b0;
+        fa_s1_big_exp       = 8'd0;
+        fa_s1_raw_sum       = 28'd0;
 
-    wire fa_nan_b  = (fa_exp_b == 8'hFF) && (fa_frac_b != 23'd0);
-    wire fa_snan_b = fa_nan_b && !fa_frac_b[22];
-    wire fa_inf_b  = (fa_exp_b == 8'hFF) && (fa_frac_b == 23'd0);
-    wire fa_zero_b = (fa_exp_b == 8'd0);
+        fa_sml_sign         = 1'b0;
+        fa_ediff            = 8'd0;
+        fa_big_sig          = 27'd0;
+        fa_sml_sig          = 27'd0;
+        fa_sml_aligned      = 27'd0;
+        fa_sticky_shift     = 1'b0;
+        fa_shifted_out_mask = 27'd0;
+
+        if (fa_nan_a || fa_nan_b) begin
+            fa_s1_special       = 1'b1;
+            fa_s1_special_res   = QNAN_F32;
+            fa_s1_special_flags = {(fa_snan_a || fa_snan_b), 4'b0000};
+        end else if (fa_inf_a && fa_inf_b) begin
+            fa_s1_special = 1'b1;
+            if (fa_sign_a != fa_sign_b) begin
+                fa_s1_special_res   = QNAN_F32;
+                fa_s1_special_flags = 5'b10000; // NV: Inf - Inf
+            end else begin
+                fa_s1_special_res   = {fa_sign_a, 8'hFF, 23'd0};
+            end
+        end else if (fa_inf_a) begin
+            fa_s1_special     = 1'b1;
+            fa_s1_special_res = {fa_sign_a, 8'hFF, 23'd0};
+        end else if (fa_inf_b) begin
+            fa_s1_special     = 1'b1;
+            fa_s1_special_res = {fa_sign_b, 8'hFF, 23'd0};
+        end else if (fa_zero_a && fa_zero_b) begin
+            fa_s1_special     = 1'b1;
+            fa_s1_special_res = {(fa_sign_a && fa_sign_b), 31'd0};
+        end else if (fa_zero_a) begin
+            fa_s1_special     = 1'b1;
+            fa_s1_special_res = {fa_sign_b, fa_exp_b, fa_frac_b};
+        end else if (fa_zero_b) begin
+            fa_s1_special     = 1'b1;
+            fa_s1_special_res = {fa_sign_a, fa_exp_a, fa_frac_a};
+        end else begin
+            if ((fa_exp_a > fa_exp_b) || ((fa_exp_a == fa_exp_b) && (fa_frac_a >= fa_frac_b))) begin
+                fa_s1_big_sign = fa_sign_a;
+                fa_s1_big_exp  = fa_exp_a;
+                fa_big_sig     = {1'b1, fa_frac_a, 3'b000};
+                fa_sml_sign    = fa_sign_b;
+                fa_sml_sig     = {1'b1, fa_frac_b, 3'b000};
+                fa_ediff       = fa_exp_a - fa_exp_b;
+            end else begin
+                fa_s1_big_sign = fa_sign_b;
+                fa_s1_big_exp  = fa_exp_b;
+                fa_big_sig     = {1'b1, fa_frac_b, 3'b000};
+                fa_sml_sign    = fa_sign_a;
+                fa_sml_sig     = {1'b1, fa_frac_a, 3'b000};
+                fa_ediff       = fa_exp_b - fa_exp_a;
+            end
+
+            if (fa_ediff >= 8'd27) begin
+                fa_sml_aligned  = 27'd1;
+                fa_sticky_shift = 1'b1;
+            end else if (fa_ediff == 8'd0) begin
+                fa_sml_aligned  = fa_sml_sig;
+                fa_sticky_shift = 1'b0;
+            end else begin
+                fa_shifted_out_mask = (27'd1 << fa_ediff) - 27'd1;
+                fa_sticky_shift     = |(fa_sml_sig & fa_shifted_out_mask);
+                fa_sml_aligned      = (fa_sml_sig >> fa_ediff) | {26'd0, fa_sticky_shift};
+            end
+
+            if (fa_s1_big_sign == fa_sml_sign) begin
+                fa_s1_raw_sum = {1'b0, fa_big_sig} + {1'b0, fa_sml_aligned};
+            end else begin
+                fa_s1_raw_sum = {1'b0, fa_big_sig} - {1'b0, fa_sml_aligned};
+            end
+        end
+    end
+
+    // -------------------------------------------------------------------------
+    // Stage 1: IEEE-754 binary32 FMUL_S (Special cases & Exponent)
+    // -------------------------------------------------------------------------
+    wire fm_sign_s1 = rs1[31] ^ rs2[31];
+    wire signed [9:0] fm_exp_s1 = $signed({2'b00, fa_exp_a}) + $signed({2'b00, fa_exp_b}) - 10'sd127;
+
+    reg        fm_s1_special;
+    reg [31:0] fm_s1_special_res;
+    reg [4:0]  fm_s1_special_flags;
+
+    always @(*) begin
+        fm_s1_special       = 1'b0;
+        fm_s1_special_res   = 32'd0;
+        fm_s1_special_flags = 5'd0;
+
+        if (fa_nan_a || fa_nan_b) begin
+            fm_s1_special       = 1'b1;
+            fm_s1_special_res   = QNAN_F32;
+            fm_s1_special_flags = {(fa_snan_a || fa_snan_b), 4'b0000};
+        end else if ((fa_inf_a && fa_zero_b) || (fa_zero_a && fa_inf_b)) begin
+            fm_s1_special       = 1'b1;
+            fm_s1_special_res   = QNAN_F32;
+            fm_s1_special_flags = 5'b10000; // NV: 0 * Inf
+        end else if (fa_inf_a || fa_inf_b) begin
+            fm_s1_special     = 1'b1;
+            fm_s1_special_res = {fm_sign_s1, 8'hFF, 23'd0};
+        end else if (fa_zero_a || fa_zero_b) begin
+            fm_s1_special     = 1'b1;
+            fm_s1_special_res = {fm_sign_s1, 31'd0};
+        end
+    end
+
+    // -------------------------------------------------------------------------
+    // Stage 1 -> Stage 2 Pipeline Registers
+    // -------------------------------------------------------------------------
+    reg               s1_valid_q;
+    reg [3:0]         s1_op_q;
+    reg [31:0]        s1_acc_q;
+    reg               s1_q31_min_edge_q;
+    reg signed [33:0] s1_pp_ll_q;
+    reg signed [33:0] s1_pp_lh_q;
+    reg signed [33:0] s1_pp_hl_q;
+    reg signed [33:0] s1_pp_hh_q;
+    reg [31:0]        s1_qres_q;
+    reg signed [15:0] s1_d0_q, s1_d1_q, s1_d2_q, s1_d3_q;
+
+    reg               s1_fa_special_q;
+    reg [31:0]        s1_fa_special_res_q;
+    reg [4:0]         s1_fa_special_flags_q;
+    reg               s1_fa_big_sign_q;
+    reg [7:0]         s1_fa_big_exp_q;
+    reg [27:0]        s1_fa_raw_sum_q;
+
+    reg               s1_fm_special_q;
+    reg [31:0]        s1_fm_special_res_q;
+    reg [4:0]         s1_fm_special_flags_q;
+    reg               s1_fm_sign_q;
+    reg signed [9:0]  s1_fm_exp_q;
+
+    // -------------------------------------------------------------------------
+    // Stage 2: Recombine 64-bit Product, Saturating MAC, DOT4S8, FADD/FMUL Norm+RNE
+    // -------------------------------------------------------------------------
+    wire [63:0] s2_mul64 = {{30{s1_pp_ll_q[33]}}, s1_pp_ll_q}
+                         + {{14{s1_pp_lh_q[33]}}, s1_pp_lh_q, 16'd0}
+                         + {{14{s1_pp_hl_q[33]}}, s1_pp_hl_q, 16'd0}
+                         + {s1_pp_hh_q[31:0], 32'd0};
+
+    wire [31:0]        s2_q31_prod = s1_q31_min_edge_q ? 32'h7FFF_FFFF : s2_mul64[62:31];
+    wire signed [32:0] s2_macq_ext = $signed({s1_acc_q[31], s1_acc_q}) + $signed({s2_q31_prod[31], s2_q31_prod});
+    wire [31:0]        s2_macq_res = (s2_macq_ext > 33'sh0_7FFF_FFFF) ? 32'h7FFF_FFFF :
+                                     (s2_macq_ext < -33'sh0_8000_0000) ? 32'h8000_0000 :
+                                     s2_macq_ext[31:0];
+
+    wire signed [31:0] s2_dot4_sum = $signed(s1_acc_q)
+                                   + {{16{s1_d0_q[15]}}, s1_d0_q}
+                                   + {{16{s1_d1_q[15]}}, s1_d1_q}
+                                   + {{16{s1_d2_q[15]}}, s1_d2_q}
+                                   + {{16{s1_d3_q[15]}}, s1_d3_q};
 
     // Function: full leading-zero count over 28-bit normalized sum/diff vector
     function [4:0] lzc28;
@@ -126,213 +305,119 @@ module fmx_v2_dsp_fpu (
         end
     endfunction
 
-    reg [31:0] fadd_res;
-    reg [4:0]  fadd_flags;
+    // Stage 2: FADD_S / FSUB_S Normalize + RNE Round + Pack
+    reg [31:0] s2_fadd_res;
+    reg [4:0]  s2_fadd_flags;
 
-    // Scratch registers for FADD/FSUB combinational block
-    reg        fa_big_sign, fa_sml_sign;
-    reg [7:0]  fa_big_exp;
-    reg [7:0]  fa_ediff;
-    reg [26:0] fa_big_sig, fa_sml_sig, fa_sml_aligned;
-    reg [27:0] fa_raw_sum;
     reg [27:0] fa_norm_sig;
     reg [4:0]  fa_lz;
     reg signed [9:0] fa_exp_adj;
     reg [23:0] fa_mant_pre;
     reg [24:0] fa_mant_rnd;
-    reg        fa_g, fa_r, fa_s, fa_lsb, fa_rup;
-    reg        fa_sticky_shift;
-    reg [26:0] fa_shifted_out_mask;
-    reg        fa_inexact;
+    reg        fa_g, fa_r, fa_s, fa_lsb, fa_rup, fa_inexact;
 
     always @(*) begin
-        fadd_res   = 32'd0;
-        fadd_flags = 5'd0;
+        s2_fadd_res   = 32'd0;
+        s2_fadd_flags = 5'd0;
+        fa_norm_sig   = 28'd0;
+        fa_lz         = 5'd0;
+        fa_exp_adj    = 10'sd0;
+        fa_mant_pre   = 24'd0;
+        fa_mant_rnd   = 25'd0;
+        fa_g          = 1'b0;
+        fa_r          = 1'b0;
+        fa_s          = 1'b0;
+        fa_lsb        = 1'b0;
+        fa_rup        = 1'b0;
+        fa_inexact    = 1'b0;
 
-        fa_big_sign = 1'b0;
-        fa_sml_sign = 1'b0;
-        fa_big_exp  = 8'd0;
-        fa_ediff    = 8'd0;
-        fa_big_sig  = 27'd0;
-        fa_sml_sig  = 27'd0;
-        fa_sml_aligned = 27'd0;
-        fa_raw_sum  = 28'd0;
-        fa_norm_sig = 28'd0;
-        fa_lz       = 5'd0;
-        fa_exp_adj  = 10'sd0;
-        fa_mant_pre = 24'd0;
-        fa_mant_rnd = 25'd0;
-        fa_g        = 1'b0;
-        fa_r        = 1'b0;
-        fa_s        = 1'b0;
-        fa_lsb      = 1'b0;
-        fa_rup      = 1'b0;
-        fa_sticky_shift = 1'b0;
-        fa_shifted_out_mask = 27'd0;
-        fa_inexact  = 1'b0;
-
-        // Special cases
-        if (fa_nan_a || fa_nan_b) begin
-            fadd_res   = QNAN_F32;
-            fadd_flags = {(fa_snan_a || fa_snan_b), 4'b0000};
-        end else if (fa_inf_a && fa_inf_b) begin
-            if (fa_sign_a != fa_sign_b) begin
-                fadd_res   = QNAN_F32;
-                fadd_flags = 5'b10000; // NV: Inf - Inf
-            end else begin
-                fadd_res   = {fa_sign_a, 8'hFF, 23'd0};
-            end
-        end else if (fa_inf_a) begin
-            fadd_res = {fa_sign_a, 8'hFF, 23'd0};
-        end else if (fa_inf_b) begin
-            fadd_res = {fa_sign_b, 8'hFF, 23'd0};
-        end else if (fa_zero_a && fa_zero_b) begin
-            // In RNE: -0 + -0 = -0, otherwise +0
-            fadd_res = {(fa_sign_a && fa_sign_b), 31'd0};
-        end else if (fa_zero_a) begin
-            fadd_res = {fa_sign_b, fa_exp_b, fa_frac_b};
-        end else if (fa_zero_b) begin
-            fadd_res = {fa_sign_a, fa_exp_a, fa_frac_a};
+        if (s1_fa_special_q) begin
+            s2_fadd_res   = s1_fa_special_res_q;
+            s2_fadd_flags = s1_fa_special_flags_q;
+        end else if (s1_fa_raw_sum_q == 28'd0) begin
+            s2_fadd_res   = 32'd0; // Exact cancellation in RNE -> +0.0
+            s2_fadd_flags = 5'd0;
         end else begin
-            // Order operands by magnitude (exponent, then significand)
-            if ((fa_exp_a > fa_exp_b) || ((fa_exp_a == fa_exp_b) && (fa_frac_a >= fa_frac_b))) begin
-                fa_big_sign = fa_sign_a;
-                fa_big_exp  = fa_exp_a;
-                fa_big_sig  = {1'b1, fa_frac_a, 3'b000};
-                fa_sml_sign = fa_sign_b;
-                fa_sml_sig  = {1'b1, fa_frac_b, 3'b000};
-                fa_ediff    = fa_exp_a - fa_exp_b;
+            if (s1_fa_raw_sum_q[27]) begin
+                fa_norm_sig = {1'b0, s1_fa_raw_sum_q[27:2], (s1_fa_raw_sum_q[1] | s1_fa_raw_sum_q[0])};
+                fa_exp_adj  = $signed({2'b00, s1_fa_big_exp_q}) + 10'sd1;
             end else begin
-                fa_big_sign = fa_sign_b;
-                fa_big_exp  = fa_exp_b;
-                fa_big_sig  = {1'b1, fa_frac_b, 3'b000};
-                fa_sml_sign = fa_sign_a;
-                fa_sml_sig  = {1'b1, fa_frac_a, 3'b000};
-                fa_ediff    = fa_exp_b - fa_exp_a;
-            end
-
-            // Align smaller significand with sticky bit preservation
-            if (fa_ediff >= 8'd27) begin
-                fa_sml_aligned  = 27'd1; // Only sticky bit set
-                fa_sticky_shift = 1'b1;
-            end else if (fa_ediff == 8'd0) begin
-                fa_sml_aligned  = fa_sml_sig;
-                fa_sticky_shift = 1'b0;
-            end else begin
-                fa_shifted_out_mask = (27'd1 << fa_ediff) - 27'd1;
-                fa_sticky_shift     = |(fa_sml_sig & fa_shifted_out_mask);
-                fa_sml_aligned      = (fa_sml_sig >> fa_ediff) | {26'd0, fa_sticky_shift};
-            end
-
-            // Add or subtract magnitudes
-            if (fa_big_sign == fa_sml_sign) begin
-                fa_raw_sum = {1'b0, fa_big_sig} + {1'b0, fa_sml_aligned};
-            end else begin
-                fa_raw_sum = {1'b0, fa_big_sig} - {1'b0, fa_sml_aligned};
-            end
-
-            // Normalize with full 24-bit (28-bit vector) leading-zero shift
-            if (fa_raw_sum == 28'd0) begin
-                fadd_res = 32'd0; // Exact cancellation in RNE -> +0.0
-            end else if (fa_raw_sum[27]) begin
-                // Carry out: shift right by 1, preserve sticky
-                fa_norm_sig = {1'b0, fa_raw_sum[27:2], (fa_raw_sum[1] | fa_raw_sum[0])};
-                fa_exp_adj  = $signed({2'b00, fa_big_exp}) + 10'sd1;
-            end else begin
-                fa_lz       = lzc28(fa_raw_sum);
-                // Normal leading-1 sits at bit 26 (lz == 1)
+                fa_lz = lzc28(s1_fa_raw_sum_q);
                 if (fa_lz == 5'd1) begin
-                    fa_norm_sig = fa_raw_sum;
-                    fa_exp_adj  = $signed({2'b00, fa_big_exp});
+                    fa_norm_sig = s1_fa_raw_sum_q;
+                    fa_exp_adj  = $signed({2'b00, s1_fa_big_exp_q});
                 end else begin
-                    // Shift left by (fa_lz - 1) for full cancellation normalization
-                    fa_norm_sig = fa_raw_sum << (fa_lz - 5'd1);
-                    fa_exp_adj  = $signed({2'b00, fa_big_exp}) - $signed({5'd0, (fa_lz - 5'd1)});
+                    fa_norm_sig = s1_fa_raw_sum_q << (fa_lz - 5'd1);
+                    fa_exp_adj  = $signed({2'b00, s1_fa_big_exp_q}) - $signed({5'd0, (fa_lz - 5'd1)});
                 end
             end
 
-            // RNE rounding & pack (only if non-zero)
-            if (fa_raw_sum != 28'd0) begin
-                fa_mant_pre = fa_norm_sig[26:3];
-                fa_g        = fa_norm_sig[2];
-                fa_r        = fa_norm_sig[1];
-                fa_s        = fa_norm_sig[0];
-                fa_lsb      = fa_mant_pre[0];
-                fa_inexact  = fa_g | fa_r | fa_s;
-                fa_rup      = fa_g && (fa_r || fa_s || fa_lsb);
-                fa_mant_rnd = {1'b0, fa_mant_pre} + {24'd0, fa_rup};
+            fa_mant_pre = fa_norm_sig[26:3];
+            fa_g        = fa_norm_sig[2];
+            fa_r        = fa_norm_sig[1];
+            fa_s        = fa_norm_sig[0];
+            fa_lsb      = fa_mant_pre[0];
+            fa_inexact  = fa_g | fa_r | fa_s;
+            fa_rup      = fa_g && (fa_r || fa_s || fa_lsb);
+            fa_mant_rnd = {1'b0, fa_mant_pre} + {24'd0, fa_rup};
 
-                if (fa_mant_rnd[24]) begin
-                    fa_mant_rnd = fa_mant_rnd >> 1;
-                    fa_exp_adj  = fa_exp_adj + 10'sd1;
-                end
+            if (fa_mant_rnd[24]) begin
+                fa_mant_rnd = fa_mant_rnd >> 1;
+                fa_exp_adj  = fa_exp_adj + 10'sd1;
+            end
 
-                if (fa_exp_adj >= 10'sd255) begin
-                    fadd_res   = {fa_big_sign, 8'hFF, 23'd0};
-                    fadd_flags = 5'b00101; // OF | NX
-                end else if (fa_exp_adj <= 10'sd0) begin
-                    fadd_res   = {fa_big_sign, 31'd0};
-                    fadd_flags = {3'b000, fa_inexact, fa_inexact}; // UF | NX if inexact
-                end else begin
-                    fadd_res   = {fa_big_sign, fa_exp_adj[7:0], fa_mant_rnd[22:0]};
-                    fadd_flags = {4'b0000, fa_inexact};
-                end
+            if (fa_exp_adj >= 10'sd255) begin
+                s2_fadd_res   = {s1_fa_big_sign_q, 8'hFF, 23'd0};
+                s2_fadd_flags = 5'b00101; // OF | NX
+            end else if (fa_exp_adj <= 10'sd0) begin
+                s2_fadd_res   = {s1_fa_big_sign_q, 31'd0};
+                s2_fadd_flags = {3'b000, fa_inexact, fa_inexact};
+            end else begin
+                s2_fadd_res   = {s1_fa_big_sign_q, fa_exp_adj[7:0], fa_mant_rnd[22:0]};
+                s2_fadd_flags = {4'b0000, fa_inexact};
             end
         end
     end
 
-    // -------------------------------------------------------------------------
-    // Combinational IEEE-754 binary32 FMUL_S (exact 48-bit prod + RNE)
-    // -------------------------------------------------------------------------
-    wire fm_sign = rs1[31] ^ rs2[31];
-    reg [31:0] fmul_res;
-    reg [4:0]  fmul_flags;
+    // Stage 2: FMUL_S Normalize + RNE Round + Pack (reuses s2_mul64[47:0])
+    reg [31:0] s2_fmul_res;
+    reg [4:0]  s2_fmul_flags;
 
-    reg [47:0] fm_prod;
+    wire [47:0] fm_prod = s2_mul64[47:0];
     reg [23:0] fm_mant_pre;
     reg [24:0] fm_mant_rnd;
     reg signed [9:0] fm_exp_adj;
     reg        fm_g, fm_r, fm_s, fm_lsb, fm_rup, fm_inexact;
 
     always @(*) begin
-        fmul_res   = 32'd0;
-        fmul_flags = 5'd0;
-        fm_prod    = 48'd0;
-        fm_mant_pre = 24'd0;
-        fm_mant_rnd = 25'd0;
-        fm_exp_adj = 10'sd0;
-        fm_g       = 1'b0;
-        fm_r       = 1'b0;
-        fm_s       = 1'b0;
-        fm_lsb     = 1'b0;
-        fm_rup     = 1'b0;
-        fm_inexact = 1'b0;
+        s2_fmul_res   = 32'd0;
+        s2_fmul_flags = 5'd0;
+        fm_mant_pre   = 24'd0;
+        fm_mant_rnd   = 25'd0;
+        fm_exp_adj    = s1_fm_exp_q;
+        fm_g          = 1'b0;
+        fm_r          = 1'b0;
+        fm_s          = 1'b0;
+        fm_lsb        = 1'b0;
+        fm_rup        = 1'b0;
+        fm_inexact    = 1'b0;
 
-        if (fa_nan_a || fa_nan_b) begin
-            fmul_res   = QNAN_F32;
-            fmul_flags = {(fa_snan_a || fa_snan_b), 4'b0000};
-        end else if ((fa_inf_a && fa_zero_b) || (fa_zero_a && fa_inf_b)) begin
-            fmul_res   = QNAN_F32;
-            fmul_flags = 5'b10000; // NV: 0 * Inf
-        end else if (fa_inf_a || fa_inf_b) begin
-            fmul_res = {fm_sign, 8'hFF, 23'd0};
-        end else if (fa_zero_a || fa_zero_b) begin
-            fmul_res = {fm_sign, 31'd0};
+        if (s1_fm_special_q) begin
+            s2_fmul_res   = s1_fm_special_res_q;
+            s2_fmul_flags = s1_fm_special_flags_q;
         end else begin
-            fm_prod    = {1'b1, fa_frac_a} * {1'b1, fa_frac_b};
-            fm_exp_adj = $signed({2'b00, fa_exp_a}) + $signed({2'b00, fa_exp_b}) - 10'sd127;
-
             if (fm_prod[47]) begin
                 fm_mant_pre = fm_prod[47:24];
                 fm_g        = fm_prod[23];
                 fm_r        = fm_prod[22];
                 fm_s        = |fm_prod[21:0];
-                fm_exp_adj  = fm_exp_adj + 10'sd1;
+                fm_exp_adj  = s1_fm_exp_q + 10'sd1;
             end else begin
                 fm_mant_pre = fm_prod[46:23];
                 fm_g        = fm_prod[22];
                 fm_r        = fm_prod[21];
                 fm_s        = |fm_prod[20:0];
+                fm_exp_adj  = s1_fm_exp_q;
             end
 
             fm_lsb      = fm_mant_pre[0];
@@ -346,20 +431,20 @@ module fmx_v2_dsp_fpu (
             end
 
             if (fm_exp_adj >= 10'sd255) begin
-                fmul_res   = {fm_sign, 8'hFF, 23'd0};
-                fmul_flags = 5'b00101; // OF | NX
+                s2_fmul_res   = {s1_fm_sign_q, 8'hFF, 23'd0};
+                s2_fmul_flags = 5'b00101; // OF | NX
             end else if (fm_exp_adj <= 10'sd0) begin
-                fmul_res   = {fm_sign, 31'd0};
-                fmul_flags = {3'b000, fm_inexact, fm_inexact};
+                s2_fmul_res   = {s1_fm_sign_q, 31'd0};
+                s2_fmul_flags = {3'b000, fm_inexact, fm_inexact};
             end else begin
-                fmul_res   = {fm_sign, fm_exp_adj[7:0], fm_mant_rnd[22:0]};
-                fmul_flags = {4'b0000, fm_inexact};
+                s2_fmul_res   = {s1_fm_sign_q, fm_exp_adj[7:0], fm_mant_rnd[22:0]};
+                s2_fmul_flags = {4'b0000, fm_inexact};
             end
         end
     end
 
     // -------------------------------------------------------------------------
-    // Sequential Control: 1-cycle registered MUL/DSP/FPU, iterative 32-cycle DIV
+    // Sequential Control: 2-cycle pipelined MUL/DSP/FPU, iterative 32-cycle DIV
     // -------------------------------------------------------------------------
     reg        busy_q;
     reg        resp_valid_q;
@@ -376,8 +461,8 @@ module fmx_v2_dsp_fpu (
     reg [31:0] div_rem_q;
     reg [31:0] div_quot_q;
 
-    wire is_div_op = (op_sel == OP_DIV) || (op_sel == OP_DIVU) ||
-                     (op_sel == OP_REM) || (op_sel == OP_REMU);
+    wire is_div_op     = (op_sel == OP_DIV) || (op_sel == OP_DIVU) ||
+                         (op_sel == OP_REM) || (op_sel == OP_REMU);
     wire is_signed_div = (op_sel == OP_DIV) || (op_sel == OP_REM);
 
     wire [31:0] abs_rs1 = (is_signed_div && rs1[31]) ? (32'd0 - rs1) : rs1;
@@ -393,25 +478,49 @@ module fmx_v2_dsp_fpu (
     wire [31:0] final_quot = div_q_neg_q ? (32'd0 - next_quot) : next_quot;
     wire [31:0] final_rem  = div_r_neg_q ? (32'd0 - next_rem)  : next_rem;
 
-    assign busy       = busy_q;
+    assign busy       = busy_q || s1_valid_q;
     assign resp_valid = resp_valid_q;
     assign resp_data  = resp_data_q;
     assign fflags     = fflags_q;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            busy_q         <= 1'b0;
-            resp_valid_q   <= 1'b0;
-            resp_data_q    <= 32'd0;
-            fflags_q       <= 5'd0;
-            div_cnt_q      <= 6'd0;
-            div_op_q       <= 4'd0;
-            div_q_neg_q    <= 1'b0;
-            div_r_neg_q    <= 1'b0;
-            div_dividend_q <= 32'd0;
-            div_divisor_q  <= 32'd0;
-            div_rem_q      <= 32'd0;
-            div_quot_q     <= 32'd0;
+            busy_q                <= 1'b0;
+            s1_valid_q            <= 1'b0;
+            s1_op_q               <= 4'd0;
+            s1_acc_q              <= 32'd0;
+            s1_q31_min_edge_q     <= 1'b0;
+            s1_pp_ll_q            <= 34'sd0;
+            s1_pp_lh_q            <= 34'sd0;
+            s1_pp_hl_q            <= 34'sd0;
+            s1_pp_hh_q            <= 34'sd0;
+            s1_qres_q             <= 32'd0;
+            s1_d0_q               <= 16'sd0;
+            s1_d1_q               <= 16'sd0;
+            s1_d2_q               <= 16'sd0;
+            s1_d3_q               <= 16'sd0;
+            s1_fa_special_q       <= 1'b0;
+            s1_fa_special_res_q   <= 32'd0;
+            s1_fa_special_flags_q <= 5'd0;
+            s1_fa_big_sign_q      <= 1'b0;
+            s1_fa_big_exp_q       <= 8'd0;
+            s1_fa_raw_sum_q       <= 28'd0;
+            s1_fm_special_q       <= 1'b0;
+            s1_fm_special_res_q   <= 32'd0;
+            s1_fm_special_flags_q <= 5'd0;
+            s1_fm_sign_q          <= 1'b0;
+            s1_fm_exp_q           <= 10'sd0;
+            resp_valid_q          <= 1'b0;
+            resp_data_q           <= 32'd0;
+            fflags_q              <= 5'd0;
+            div_cnt_q             <= 6'd0;
+            div_op_q              <= 4'd0;
+            div_q_neg_q           <= 1'b0;
+            div_r_neg_q           <= 1'b0;
+            div_dividend_q        <= 32'd0;
+            div_divisor_q         <= 32'd0;
+            div_rem_q             <= 32'd0;
+            div_quot_q            <= 32'd0;
         end else begin
             resp_valid_q <= 1'b0;
 
@@ -432,6 +541,44 @@ module fmx_v2_dsp_fpu (
                 end else begin
                     div_cnt_q <= div_cnt_q + 6'd1;
                 end
+            end else if (s1_valid_q) begin
+                // Stage 2 completion
+                s1_valid_q   <= 1'b0;
+                resp_valid_q <= 1'b1;
+                case (s1_op_q)
+                    OP_MUL: begin
+                        resp_data_q <= s2_mul64[31:0];
+                        fflags_q    <= 5'd0;
+                    end
+                    OP_MULH, OP_MULHU: begin
+                        resp_data_q <= s2_mul64[63:32];
+                        fflags_q    <= 5'd0;
+                    end
+                    OP_MACQ31: begin
+                        resp_data_q <= s2_macq_res;
+                        fflags_q    <= 5'd0;
+                    end
+                    OP_QADD32, OP_QSUB32: begin
+                        resp_data_q <= s1_qres_q;
+                        fflags_q    <= 5'd0;
+                    end
+                    OP_DOT4S8: begin
+                        resp_data_q <= s2_dot4_sum;
+                        fflags_q    <= 5'd0;
+                    end
+                    OP_FADD_S, OP_FSUB_S: begin
+                        resp_data_q <= s2_fadd_res;
+                        fflags_q    <= s2_fadd_flags;
+                    end
+                    OP_FMUL_S: begin
+                        resp_data_q <= s2_fmul_res;
+                        fflags_q    <= s2_fmul_flags;
+                    end
+                    default: begin
+                        resp_data_q <= 32'd0;
+                        fflags_q    <= 5'd0;
+                    end
+                endcase
             end else if (req_valid) begin
                 if (is_div_op) begin
                     // RISC-V special cases for DIV/DIVU/REM/REMU
@@ -459,49 +606,31 @@ module fmx_v2_dsp_fpu (
                         div_quot_q     <= 32'd0;
                     end
                 end else begin
-                    resp_valid_q <= 1'b1;
-                    case (op_sel)
-                        OP_MUL: begin
-                            resp_data_q <= mul_ss[31:0];
-                            fflags_q    <= 5'd0;
-                        end
-                        OP_MULH: begin
-                            resp_data_q <= mul_ss[63:32];
-                            fflags_q    <= 5'd0;
-                        end
-                        OP_MULHU: begin
-                            resp_data_q <= mul_uu[63:32];
-                            fflags_q    <= 5'd0;
-                        end
-                        OP_MACQ31: begin
-                            resp_data_q <= macq_res;
-                            fflags_q    <= 5'd0;
-                        end
-                        OP_QADD32: begin
-                            resp_data_q <= qadd_res;
-                            fflags_q    <= 5'd0;
-                        end
-                        OP_QSUB32: begin
-                            resp_data_q <= qsub_res;
-                            fflags_q    <= 5'd0;
-                        end
-                        OP_DOT4S8: begin
-                            resp_data_q <= dot4_sum;
-                            fflags_q    <= 5'd0;
-                        end
-                        OP_FADD_S, OP_FSUB_S: begin
-                            resp_data_q <= fadd_res;
-                            fflags_q    <= fadd_flags;
-                        end
-                        OP_FMUL_S: begin
-                            resp_data_q <= fmul_res;
-                            fflags_q    <= fmul_flags;
-                        end
-                        default: begin
-                            resp_data_q <= 32'd0;
-                            fflags_q    <= 5'd0;
-                        end
-                    endcase
+                    // Stage 1 latch for 2-cycle MUL/DSP/FPU
+                    s1_valid_q            <= 1'b1;
+                    s1_op_q               <= op_sel;
+                    s1_acc_q              <= acc_in;
+                    s1_q31_min_edge_q     <= (rs1 == 32'h8000_0000) && (rs2 == 32'h8000_0000);
+                    s1_pp_ll_q            <= pp_ll;
+                    s1_pp_lh_q            <= pp_lh;
+                    s1_pp_hl_q            <= pp_hl;
+                    s1_pp_hh_q            <= pp_hh;
+                    s1_qres_q             <= (op_sel == OP_QADD32) ? qadd_res : qsub_res;
+                    s1_d0_q               <= d0_s1;
+                    s1_d1_q               <= d1_s1;
+                    s1_d2_q               <= d2_s1;
+                    s1_d3_q               <= d3_s1;
+                    s1_fa_special_q       <= fa_s1_special;
+                    s1_fa_special_res_q   <= fa_s1_special_res;
+                    s1_fa_special_flags_q <= fa_s1_special_flags;
+                    s1_fa_big_sign_q      <= fa_s1_big_sign;
+                    s1_fa_big_exp_q       <= fa_s1_big_exp;
+                    s1_fa_raw_sum_q       <= fa_s1_raw_sum;
+                    s1_fm_special_q       <= fm_s1_special;
+                    s1_fm_special_res_q   <= fm_s1_special_res;
+                    s1_fm_special_flags_q <= fm_s1_special_flags;
+                    s1_fm_sign_q          <= fm_sign_s1;
+                    s1_fm_exp_q           <= fm_exp_s1;
                 end
             end
         end
