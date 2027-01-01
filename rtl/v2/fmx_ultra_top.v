@@ -383,7 +383,7 @@ module fmx_ultra_top #(
     wire [31:0] dsp_resp_data;
     wire [4:0]  dsp_fflags;
 
-    assign dsp_req_valid = ex1_s0_valid && ex1_s0_is_dsp_fpu && !dsp_busy;
+    // dsp_req_valid and ex2_dsp_stall assigned below after eprev_stall declaration
 
     fmx_v2_dsp_fpu u_dsp_fpu (
         .clk        (clk),
@@ -509,6 +509,8 @@ module fmx_ultra_top #(
     assign trap_cause_out   = csr_trap_cause;
     assign active_epoch_out = active_epoch;
     assign eprev_stall_out  = eprev_stall;
+    wire ex2_dsp_stall      = ex2_s0_valid && ex2_s0_is_dsp_fpu && !dsp_resp_valid && !ex2_s0_trap;
+    assign dsp_req_valid    = ex1_s0_valid && ex1_s0_is_dsp_fpu && !dsp_busy && !ex2_dsp_stall && !eprev_stall;
 
     // -------------------------------------------------------------------------
     // Helper Functions (Verilog-2005 pure combinational)
@@ -1128,7 +1130,7 @@ module fmx_ultra_top #(
     wire ex1_s0_trap = ex1_s0_valid && (ex1_s0_illegal || ex1_s0_bchk_fault);
     wire ex1_s1_trap = ex1_s1_valid && ex1_s1_bchk_fault;
 
-    wire global_stall = eprev_stall || dsp_busy || zcmp_active;
+    wire global_stall = eprev_stall || dsp_busy || ex2_dsp_stall || zcmp_active;
     wire trap_flush   = commit_s0_trap || (commit_s0_ok && wb_s0_is_mret);
 
     // -------------------------------------------------------------------------
@@ -1386,31 +1388,36 @@ module fmx_ultra_top #(
             // -----------------------------------------------------------------
             // 3. EX2/MEM -> WB & D$ / 2-Entry Coalescing MSHR Allocation
             // -----------------------------------------------------------------
-            wb_s0_valid      <= ex2_s0_valid && !commit_s0_trap;
-            wb_s0_pc         <= ex2_s0_pc;
-            wb_s0_data       <= ex2_s0_is_csr  ? csr_rdata :
-                                ex2_s0_is_load ? dc_load_word :
-                                ex2_s0_is_dsp_fpu ? dsp_resp_data :
-                                ex2_s0_res;
-            wb_s0_rd         <= ex2_s0_rd;
-            wb_s0_wr_gpr     <= ex2_s0_wr_gpr;
-            wb_s0_wr_fpr     <= ex2_s0_wr_fpr;
-            wb_s0_is_csr     <= ex2_s0_is_csr;
-            wb_s0_csr_addr   <= ex2_s0_csr_addr;
-            wb_s0_csr_wdata  <= ex2_s0_csr_wdata;
-            wb_s0_is_mret    <= ex2_s0_is_mret;
-            wb_s0_trap       <= ex2_s0_trap;
-            wb_s0_trap_cause <= ex2_s0_trap_cause;
-            wb_s0_trap_val   <= ex2_s0_trap_val;
+            if (ex2_dsp_stall) begin
+                wb_s0_valid <= 1'b0;
+                wb_s1_valid <= 1'b0;
+            end else begin
+                wb_s0_valid      <= ex2_s0_valid && !commit_s0_trap;
+                wb_s0_pc         <= ex2_s0_pc;
+                wb_s0_data       <= ex2_s0_is_csr  ? csr_rdata :
+                                    ex2_s0_is_load ? dc_load_word :
+                                    ex2_s0_is_dsp_fpu ? dsp_resp_data :
+                                    ex2_s0_res;
+                wb_s0_rd         <= ex2_s0_rd;
+                wb_s0_wr_gpr     <= ex2_s0_wr_gpr;
+                wb_s0_wr_fpr     <= ex2_s0_wr_fpr;
+                wb_s0_is_csr     <= ex2_s0_is_csr;
+                wb_s0_csr_addr   <= ex2_s0_csr_addr;
+                wb_s0_csr_wdata  <= ex2_s0_csr_wdata;
+                wb_s0_is_mret    <= ex2_s0_is_mret;
+                wb_s0_trap       <= ex2_s0_trap;
+                wb_s0_trap_cause <= ex2_s0_trap_cause;
+                wb_s0_trap_val   <= ex2_s0_trap_val;
 
-            // Unconditionally squash Slot 1 WB if Slot 0 traps!
-            wb_s1_valid  <= ex2_s1_valid && !ex2_s0_trap && !commit_s0_trap;
-            wb_s1_pc     <= ex2_s1_pc;
-            wb_s1_data   <= ex2_s1_is_load ? dc_load_word : ex2_s1_res;
-            wb_s1_rd     <= ex2_s1_rd;
-            wb_s1_wr_gpr <= ex2_s1_wr_gpr;
+                // Unconditionally squash Slot 1 WB if Slot 0 traps!
+                wb_s1_valid  <= ex2_s1_valid && !ex2_s0_trap && !commit_s0_trap;
+                wb_s1_pc     <= ex2_s1_pc;
+                wb_s1_data   <= ex2_s1_is_load ? dc_load_word : ex2_s1_res;
+                wb_s1_rd     <= ex2_s1_rd;
+                wb_s1_wr_gpr <= ex2_s1_wr_gpr;
+            end
 
-            if (mem_req_valid) begin
+            if (mem_req_valid && !ex2_dsp_stall) begin
                 if (mem_req_is_we) begin
                     // Write-through to Cap-NoC STQ (never fires if Slot 0 trapped!)
                     stq_valid <= 1'b1;
@@ -1474,7 +1481,7 @@ module fmx_ultra_top #(
             if (trap_flush) begin
                 ex2_s0_valid <= 1'b0;
                 ex2_s1_valid <= 1'b0;
-            end else if (!eprev_stall) begin
+            end else if (!eprev_stall && !ex2_dsp_stall) begin
                 ex2_s0_valid      <= ex1_s0_valid;
                 ex2_s0_pc         <= ex1_s0_pc;
                 ex2_s0_res        <= (ex1_s0_is_jal || ex1_s0_is_jalr) ?
