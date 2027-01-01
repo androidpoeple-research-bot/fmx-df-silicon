@@ -29,17 +29,16 @@
 |---|---|---|---|
 | `FMX.BCHK rd, rs1, rs2` | `funct3 = 3'b000` | Unsigned index check: `idx = rs1`, `len = rs2`. If `idx >= len`, trap; else `rd = idx`. | Raises `mcause = 0x18` (`FMX_BOUNDS`) if `rs1 >= rs2` |
 | `FMX.BCHKR rd, rs1, rs2` | `funct3 = 3'b001` | Unsigned range-remaining check: `off = rs1`, `len = rs2`. If `off > len`, trap; else `rd = len - off`. | Raises `mcause = 0x18` (`FMX_BOUNDS`) if `rs1 > rs2` |
-| `FMX.EPREV rs1` | `funct3 = 3'b010` | Atomic memory-drain and `mepoch_active[15:0]` advance. If `rs1[15:0] == 0`, hardware auto-increments skipping `0`. | Asserts `eprev_stall = 1` while `in_flight_mem == 1` |
-| ~~`FMX.WGST`~~ | **DELETED** | Explicitly removed in ISA v2.0. Encoding is reserved and traps as illegal instruction. | Illegal instruction |
+| `FMX.BCHK_SPAN rd, rs1, rs2` | `funct3 = 3'b010` | 33-bit carry-safe span check: `span_end[32:0] = {1'b0, rs1} + {17'd0, rs2[15:0]}`, `limit_ext = {1'b0, limit}`. If `span_end > limit_ext`, trap; else `rd = span_end[31:0]`. | Raises `mcause = 0x18` (`FMX_BOUNDS`) on overflow/OOB |
+| `FMX.EPREV rs1` | `funct3 = 3'b011` | Atomic memory-drain and `mepoch_active[15:0]` advance. If `rs1[15:0] == 0`, hardware auto-increments skipping `0` (`0xFFFF -> 0x0001`). | Asserts `eprev_stall = 1` while `in_flight_mem == 1` |
 
-**33-bit Carry-Safe Span Check (`FMX_BCHK_SPAN`):**
-Internal ALU micro-operation (`alu_op = 26`) computes:
+**33-bit Carry-Safe Span Check (`FMX.BCHK_SPAN`, `funct3 = 3'b010`, `alu_op = 26`):**
 ```text
 span_end[32:0]  = {1'b0, base_plus_off[31:0]} + {17'd0, width[15:0]}
 limit_ext[32:0] = {1'b0, limit[31:0]}
 bchk_fault      = (span_end > limit_ext)
 ```
-This eliminates 32-bit unsigned wraparound escapes when `base + off + width >= 2^32`.
+This eliminates 32-bit unsigned wraparound escapes when `base + off + width >= 2^32`. `FMX.WGST` from v1.1 is **DELETED** in ISA v2.0.
 
 ### 2.2 `custom-1` (`opcode = 7'b0101011 = 0x2B`) — Saturating DSP & Packed Dot Product
 
@@ -67,13 +66,15 @@ This eliminates 32-bit unsigned wraparound escapes when `base + off + width >= 2
 
 | Address | Name | Access | Reset Value | Description |
 |---:|---|---|---:|---|
+| `0x001` | `fflags` | RW | `0x0000_0000` | IEEE-754 exception flags `{NV, DZ, OF, UF, NX}` |
 | `0x300` | `mstatus` | RW | `0x0000_1800` | MIE (`[3]`), MPIE (`[7]`), MPP (`[12:11] = 2'b11`) |
 | `0x305` | `mtvec` | RW | `0x0000_0000` | Trap vector base & mode |
 | `0x341` | `mepc` | RW | `0x0000_0000` | Exception PC (`[0]` hardwired to `0`) |
 | `0x342` | `mcause` | RW | `0x0000_0000` | Trap cause code |
 | `0x343` | `mtval` | RW | `0x0000_0000` | Trap value |
 | `0x7C0` | `mepoch_active` | RW | `0x0000_0001` | Active `epoch[15:0]` (value `0` reserved/forbidden; coerced to `1` on direct write) |
-| `0x7C2` | `mtrap_fmx` | RW | `0x0000_0000` | Latches `{trap_cause[15:0], active_epoch[15:0]}` on FMX traps (`0x18..0x1B`) |
+| `0x7C1` | `mtrap_fmx` | RW | `0x0000_0000` | Latches `{trap_cause[15:0], active_epoch[15:0]}` on FMX traps (`0x18..0x1B`) |
+| `0x7C2` | `mcap_id` | RW | `0x0000_0000` | Active Capability Register File ID |
 | `0xB00` | `mcycle` | RW | `0x0000_0000` | Lower 32 bits of cycle counter |
 | `0xB02` | `minstret` | RW | `0x0000_0000` | Lower 32 bits of retired instruction counter |
 

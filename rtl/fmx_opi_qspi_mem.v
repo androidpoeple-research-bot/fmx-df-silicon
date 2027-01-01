@@ -3,7 +3,7 @@
 // Strict Pure Verilog-2005 (iverilog -g2005 / verilator / yosys clean).
 //
 // Address Apertures (byte address req_addr[31:0]):
-//   - 0x0000_0000 .. 0x0FFF_FFFF : QSPI Flash XIP / DMA (Read-Only; writes return resp_err = 1)
+//   - 0x2000_0000 .. 0x2FFF_FFFF : QSPI Flash XIP / DMA (Read-Only; writes return resp_err = 1)
 //   - 0x1000_0000 .. 0x1FFF_FFFF : 8-bit OPI/HyperRAM PSRAM (R/W burst, latency = OPI_LATENCY)
 //   - Other                      : Decode fault (resp_err = 1)
 //
@@ -20,7 +20,9 @@ module fmx_opi_qspi_mem #(
     parameter integer QSPI_LATENCY = 2,
     parameter integer CMO_LATENCY  = 3,
     parameter integer PSRAM_WORDS  = 1024,
-    parameter integer QSPI_WORDS   = 256
+    parameter integer QSPI_WORDS   = 256,
+    parameter [3:0]   QSPI_PREFIX  = 4'h2,
+    parameter [3:0]   OPI_PREFIX   = 4'h1
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -88,8 +90,8 @@ module fmx_opi_qspi_mem #(
     // Aperture decoding
     wire is_qspi_ap;
     wire is_opi_ap;
-    assign is_qspi_ap = (req_addr[31:28] == 4'h0);
-    assign is_opi_ap  = (req_addr[31:28] == 4'h1);
+    assign is_qspi_ap = (req_addr[31:28] == QSPI_PREFIX);
+    assign is_opi_ap  = (req_addr[31:28] == OPI_PREFIX);
 
     // -------------------------------------------------------------------------
     // Behavioral/Synthesizable Backing Arrays for Standalone XIP/PSRAM Model

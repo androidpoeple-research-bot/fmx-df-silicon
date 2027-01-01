@@ -224,13 +224,13 @@ module tb_fmx_opi_qspi;
         end
 
         // ---------------------------------------------------------------------
-        // Test 3: QSPI Flash XIP read returns preloaded firmware word
+        // Test 3: QSPI Flash XIP read returns preloaded firmware word (0x2000_0000)
         // ---------------------------------------------------------------------
         @(negedge clk);
         req_valid     = 1'b1;
         req_we        = 1'b0;
         req_burst_len = 4'd1; // 2 beats
-        req_addr      = 32'h0000_0000;
+        req_addr      = 32'h2000_0000;
         @(posedge clk);
         @(negedge clk);
         req_valid = 1'b0;
@@ -265,7 +265,7 @@ module tb_fmx_opi_qspi;
         req_valid     = 1'b1;
         req_we        = 1'b1;
         req_burst_len = 4'd0;
-        req_addr      = 32'h0000_0000;
+        req_addr      = 32'h2000_0000;
         req_wdata     = 32'hBAD0_BEEF;
         @(posedge clk);
         #1;
@@ -287,6 +287,33 @@ module tb_fmx_opi_qspi;
         end
         if (dut.qspi_mem[0] !== 32'hF00D_0001) begin
             $display("FAIL: QSPI write corrupted read-only Flash memory!");
+            errors = errors + 1;
+        end
+
+        // ---------------------------------------------------------------------
+        // Test 4b: Verify 0x0000_0000 (S0 SRAM window) is unmapped in QSPI/OPI
+        // ---------------------------------------------------------------------
+        @(negedge clk);
+        req_valid     = 1'b1;
+        req_we        = 1'b0;
+        req_burst_len = 4'd0;
+        req_addr      = 32'h0000_0000;
+        @(posedge clk);
+        #1;
+        if (!resp_valid || !resp_err) begin
+            cyc = 0;
+            while (!resp_valid && cyc < 8) begin
+                @(negedge clk);
+                req_valid = 1'b0;
+                @(posedge clk);
+                #1;
+                cyc = cyc + 1;
+            end
+        end
+        @(negedge clk);
+        req_valid = 1'b0;
+        if (!resp_valid || !resp_err) begin
+            $display("FAIL: 0x0000_0000 did not return unmapped resp_err (valid=%b err=%b)", resp_valid, resp_err);
             errors = errors + 1;
         end
 
