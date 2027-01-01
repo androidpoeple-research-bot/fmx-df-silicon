@@ -206,10 +206,15 @@ module tb_fmx_soc_v2;
             dut.s0_mem[k] = 64'd0;
         end
 
+        // M0 (Ultra v2) safe boot loop at S0 0x00:
+        //   0x00: nop
+        //   0x04: jal x0, 0 (park safely inside cap 0)
+        dut.s0_mem[0] = 64'h0000_006F_0000_0013;
+
         // M1 (Pro v2) boot program:
         //   0x00: addi x1, x0, 1         (cap_id = 1)
         //   0x04: csrrw x0, 0x7C2, x1    (mcap_id_q <= 1)
-        //   0x08: lui  x2, 0x20000       (QSPI window 0x2000_0000 -> remapped to 0x0000_0000)
+        //   0x08: lui  x2, 0x20000       (QSPI window 0x2000_0000)
         //   0x0C: lw   x3, 0(x2)         (read QSPI word 0 via Cap-NoC S1)
         //   0x10: jal  x0, 0x10
         dut.pro_itcm_mem[0] = 32'h0010_0093;
@@ -239,13 +244,13 @@ module tb_fmx_soc_v2;
         rst_rf_n = 1'b1;
         repeat (4) @(posedge clk);
 
-        // Allocate capabilities:
+        // Allocate capabilities (Cap-NoC computes eff_addr = base + offset):
         //   cap 0: M0 (Ultra) RWX on S0 (0x0000_0000 .. 0x0000_1000)
-        //   cap 1: M1 (Pro)   R-- on S1 QSPI (0x2000_0000 .. 0x2000_0400)
+        //   cap 1: M1 (Pro)   R-- direct window covering S1 QSPI (0x0000_0000 .. 0x2000_0400)
         //   cap 3: M3 (Nano)  RW- on S0 (0x0000_0000 .. 0x0000_1000)
-        //   cap 4: M4 (BB)    RW- on S0 (0x0000_0800 .. 0x0000_0900)
+        //   cap 4: M4 (BB)    RW- on S0 (0x0000_0800 .. 0x0000_0900, 256B slice)
         issue_cap_cmd(CAP_OP_ALLOC, 4'd0, 32'h0000_0000, 32'h0000_1000, 3'b111, 3'd0);
-        issue_cap_cmd(CAP_OP_ALLOC, 4'd1, 32'h2000_0000, 32'h2000_0400, 3'b001, 3'd1);
+        issue_cap_cmd(CAP_OP_ALLOC, 4'd1, 32'h0000_0000, 32'h2000_0400, 3'b001, 3'd1);
         issue_cap_cmd(CAP_OP_ALLOC, 4'd3, 32'h0000_0000, 32'h0000_1000, 3'b011, 3'd3);
         issue_cap_cmd(CAP_OP_ALLOC, 4'd4, 32'h0000_0800, 32'h0000_0900, 3'b011, 3'd4);
 
@@ -260,10 +265,20 @@ module tb_fmx_soc_v2;
         check_eq(dut.u_pro.mcap_id_q == 4'd1,          "M1 Pro CSR 0x7C2 mcap_id_q == 1");
         check_eq(dut.u_nano.mcap_id_q == 4'd3,         "M3 Nano CSR 0x7C2 mcap_id_q == 3");
 
+        // Clear any pre-allocation boot fault before isolating M4 OOB attribution
+        @(negedge clk);
+        fault_clr = 1'b1;
+        @(posedge clk);
+        @(negedge clk);
+        fault_clr = 1'b0;
+        repeat (2) @(posedge clk);
+        check_eq(cap_fault === 1'b0, "cap_fault cleared before M4 OOB test");
+
         // (c) Verify M4 (BB Modem DMA) isolated capability fault attribution (fault_master_id == 3'd4)
+        // Cap 4 covers [0x800, 0x900). Offset 0x140 -> eff_addr 0x940 >= 0x900 (ERR_CAP_BOUNDS).
         force dut.bb_dma_req_valid = 1'b1;
         force dut.bb_dma_req_we    = 1'b1;
-        force dut.bb_dma_req_addr  = 32'h0000_0040; // Outside M4 cap 4 [0x800, 0x900)
+        force dut.bb_dma_req_addr  = 32'h0000_0140;
         force dut.bb_dma_req_wdata = 32'hDEAD_BEEF;
         repeat (6) @(posedge clk);
         release dut.bb_dma_req_valid;
@@ -274,11 +289,17 @@ module tb_fmx_soc_v2;
 
         check_eq(cap_fault === 1'b1,              "M4 BB DMA OOB write triggered cap_fault");
         check_eq(fault_master_id === 3'd4,        "M4 BB DMA fault attributed to fault_master_id == 3'd4");
+        check_eq(fault_status === 3'd3,           "M4 BB DMA fault status == ERR_CAP_BOUNDS (3)");
         check_eq(dut.s0_mem[8][31:0] == 32'h0000_005A, "M4 OOB write did NOT corrupt S0 SRAM");
+        check_eq(dut.s0_mem[296][31:0] == 32'd0,  "M4 OOB target 0x940 remained untouched");
 
-        $display("tb_fmx_soc_v2 summary: PASS=%0d FAIL=%0d", pass_cnt, fail_cnt);
-        if (fail_cnt != 0) $finish(1);
-        $finish(0);
+        if (fail_cnt == 0) begin
+            $display("PASS: tb_fmx_soc_v2 (PASS=%0d FAIL=0)", pass_cnt);
+            $finish(0);
+        end else begin
+            $display("FAIL: tb_fmx_soc_v2 (PASS=%0d FAIL=%0d)", pass_cnt, fail_cnt);
+            $finish(1);
+        end
     end
 
 endmodule

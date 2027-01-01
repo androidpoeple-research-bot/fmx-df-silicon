@@ -510,7 +510,9 @@ jobs:
             rtl/fmx_g_nano.v rtl/fmx_bb_modem.v rtl/fmx_uart_lite.v rtl/fmx_timer_lite.v \
             rtl/fmx_soc_v2_top.v tb/tb_fmx_soc_v2.v
           vvp out/tb_fmx_soc_v2.vvp | tee out/tb_fmx_soc_v2_iverilog.log
-          grep -q "PASS" out/tb_fmx_soc_v2_iverilog.log
+          grep -q "PASS: tb_fmx_soc_v2" out/tb_fmx_soc_v2_iverilog.log
+          grep -q "FAIL=0" out/tb_fmx_soc_v2_iverilog.log
+          ! grep -q "\[FAIL\]" out/tb_fmx_soc_v2_iverilog.log
 
       - name: Verify honest 28nm floorplan v2 assertions
         run: |
