@@ -525,9 +525,88 @@ jobs:
           path: out/*.log
           retention-days: 14
 
+  family-v3-sim:
+    name: Family v3 IP Sim & Synth (${{ matrix.sku }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sku: FMX-C520-OoO
+            tb: tb_fmx_c520_ooo
+            tb_file: tb/tb_fmx_c520_ooo.v
+            top: fmx_c520_ooo_top
+            rtl_files: "rtl/fmx_sram_macros.v rtl/v2/fmx_v2_alu_bchk.v rtl/v2/fmx_v2_csr_epoch.v rtl/v2/fmx_c520_ooo_top.v"
+          - sku: FMX-N100-NPU
+            tb: tb_fmx_n100_npu
+            tb_file: tb/tb_fmx_n100_npu.v
+            top: fmx_n100_npu
+            rtl_files: "rtl/v2/fmx_n100_npu.v"
+          - sku: FMX-B200-Baseband
+            tb: tb_fmx_b200_baseband
+            tb_file: tb/tb_fmx_b200_baseband.v
+            top: fmx_b200_baseband
+            rtl_files: "rtl/v2/fmx_b200_baseband.v"
+          - sku: FMX-G216-GPU
+            tb: tb_fmx_g216_gpu
+            tb_file: tb/tb_fmx_g216_gpu.v
+            top: fmx_g216_gpu
+            rtl_files: "rtl/fmx_sram_macros.v rtl/v2/fmx_g216_gpu.v"
+          - sku: FMX-M100-ISP
+            tb: tb_fmx_m100_isp_media
+            tb_file: tb/tb_fmx_m100_isp_media.v
+            top: fmx_m100_isp_media
+            rtl_files: "rtl/v2/fmx_m100_isp_media.v"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Icarus Verilog, Verilator and Yosys
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq iverilog verilator yosys
+
+      - name: Run Icarus Verilog, Verilator simulation and Yosys synthesis check
+        env:
+          SKU: ${{ matrix.sku }}
+          TB_NAME: ${{ matrix.tb }}
+          TB_FILE: ${{ matrix.tb_file }}
+          TOP_MOD: ${{ matrix.top }}
+          RTL_FILES: ${{ matrix.rtl_files }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          read -r -a RTL_ARR <<< "${RTL_FILES}"
+
+          echo "=== Icarus Verilog: ${SKU} (${TB_NAME}) ==="
+          iverilog -g2005 -I rtl/v2 -o "out/${TB_NAME}.vvp" "${RTL_ARR[@]}" "${TB_FILE}"
+          vvp "out/${TB_NAME}.vvp" | tee "out/${TB_NAME}_iverilog.log"
+          grep -q "PASS: ${TB_NAME}" "out/${TB_NAME}_iverilog.log"
+
+          echo "=== Verilator: ${SKU} (${TB_NAME}) ==="
+          verilator --binary --timing --top-module "${TB_NAME}" --timescale 1ns/1ps -Irtl/v2 \
+            -Wno-TIMESCALEMOD -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNOPTFLAT -Wno-BLKSEQ -Wno-INITIALDLY -Wno-LATCH \
+            -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Wno-VARHIDDEN -Wno-SYNCASYNCNET \
+            -Wno-EOFNEWLINE -Wno-CASEINCOMPLETE -Wno-UNSIGNED -Wno-PINCONNECTEMPTY \
+            --Mdir "out/obj_${TB_NAME}" "${RTL_ARR[@]}" "${TB_FILE}"
+          "./out/obj_${TB_NAME}/V${TB_NAME}" | tee "out/${TB_NAME}_verilator.log"
+          grep -q "PASS: ${TB_NAME}" "out/${TB_NAME}_verilator.log"
+
+          echo "=== Yosys Synthesis Check: ${SKU} (${TOP_MOD}) ==="
+          yosys -p "read_verilog -Irtl/v2 ${RTL_FILES}; hierarchy -check -top ${TOP_MOD}; proc; opt; check -assert; stat" \
+            | tee "out/${TOP_MOD}_yosys.log"
+
+      - name: Upload Family v3 logs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: family-v3-${{ matrix.sku }}
+          path: out/*.log
+          retention-days: 14
+
   ci-gate:
     name: CI Gate
-    needs: [static-checks, formal, sim, cpu-v2-sim, soc-v2-sim, synth]
+    needs: [static-checks, formal, sim, cpu-v2-sim, soc-v2-sim, family-v3-sim, synth]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -539,10 +618,11 @@ jobs:
           RES_SIM: ${{ needs.sim.result }}
           RES_CPU_V2_SIM: ${{ needs.cpu-v2-sim.result }}
           RES_SOC_V2: ${{ needs.soc-v2-sim.result }}
+          RES_V3: ${{ needs.family-v3-sim.result }}
           RES_SYNTH: ${{ needs.synth.result }}
         run: |
           set -euo pipefail
-          echo "static-checks=${RES_STATIC} formal=${RES_FORMAL} sim=${RES_SIM} cpu-v2-sim=${RES_CPU_V2_SIM} soc-v2-sim=${RES_SOC_V2} synth=${RES_SYNTH}"
+          echo "static-checks=${RES_STATIC} formal=${RES_FORMAL} sim=${RES_SIM} cpu-v2-sim=${RES_CPU_V2_SIM} soc-v2-sim=${RES_SOC_V2} family-v3-sim=${RES_V3} synth=${RES_SYNTH}"
           if [ "${RES_STATIC}" != "success" ]; then
             echo "::error::static-checks failed (${RES_STATIC})"
             exit 1
@@ -557,6 +637,10 @@ jobs:
           fi
           if [ "${RES_SOC_V2}" != "success" ]; then
             echo "::error::soc-v2-sim failed (${RES_SOC_V2})"
+            exit 1
+          fi
+          if [ "${RES_V3}" != "success" ]; then
+            echo "::error::family-v3-sim failed (${RES_V3})"
             exit 1
           fi
           if [ "${RES_FORMAL}" != "success" ] && [ "${RES_FORMAL}" != "skipped" ]; then

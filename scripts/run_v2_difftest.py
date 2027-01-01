@@ -79,7 +79,25 @@ def enc_j(imm21: int, rd: int, opcode: int) -> int:
     )
 
 
-def generate_stream(seed: int, count: int) -> List[int]:
+def enc_b(imm13: int, rs2: int, rs1: int, funct3: int, opcode: int = 0x63) -> int:
+    v = imm13 & 0x1FFF
+    bit12 = (v >> 12) & 1
+    bits10_5 = (v >> 5) & 0x3F
+    bits4_1 = (v >> 1) & 0xF
+    bit11 = (v >> 11) & 1
+    return (
+        (bit12 << 31)
+        | (bits10_5 << 25)
+        | ((rs2 & 0x1F) << 20)
+        | ((rs1 & 0x1F) << 15)
+        | ((funct3 & 0x7) << 12)
+        | (bits4_1 << 8)
+        | (bit11 << 7)
+        | (opcode & 0x7F)
+    )
+
+
+def generate_stream(seed: int, count: int, core: str = "c110") -> List[int]:
     rng = random.Random(seed)
     words: List[int] = []
 
@@ -112,8 +130,32 @@ def generate_stream(seed: int, count: int) -> List[int]:
     ]
     immi_ops = [0x0, 0x2, 0x3, 0x4, 0x6, 0x7]  # ADDI/SLTI/SLTIU/XORI/ORI/ANDI
 
+    m_ops = [
+        (0x01, 0x0),  # MUL
+        (0x01, 0x1),  # MULH
+    ]
+    bitmanip_ops_c210 = [
+        (0x10, 0x2),  # SH1ADD (Zba)
+        (0x10, 0x4),  # SH2ADD (Zba)
+        (0x05, 0x4),  # MIN    (Zbb)
+        (0x05, 0x6),  # MAX    (Zbb)
+        (0x14, 0x1),  # BSET   (Zbs)
+        (0x24, 0x1),  # BCLR   (Zbs)
+    ]
+    bitmanip_ops_c320 = [
+        (0x10, 0x2),  # SH1ADD (Zba)
+        (0x10, 0x4),  # SH2ADD (Zba)
+        (0x10, 0x6),  # SH3ADD (Zba)
+        (0x20, 0x7),  # ANDN   (Zbb)
+        (0x20, 0x6),  # ORN    (Zbb)
+        (0x20, 0x4),  # XNOR   (Zbb)
+    ]
+    bitmanip_ops = bitmanip_ops_c320 if core == "c320" else bitmanip_ops_c210
+    branch_f3s = [0x0, 0x1, 0x4, 0x5, 0x6, 0x7]  # BEQ/BNE/BLT/BGE/BLTU/BGEU
+
+    max_kind = 9 if core == "c110" else 11
     for _ in range(count):
-        kind = rng.randint(0, 9)
+        kind = rng.randint(0, max_kind)
         rd = rng.randint(1, 29)
         rs1 = rng.randint(0, 29)
         rs2 = rng.randint(0, 29)
@@ -137,7 +179,7 @@ def generate_stream(seed: int, count: int) -> List[int]:
         elif kind == 8:
             # LUI
             words.append(enc_u(rng.randint(0, 0xFFFFF), rd, 0x37))
-        else:
+        elif kind == 9:
             # Guaranteed-passing FMX.BCHK / FMX.BCHKR (idx < limit)
             idx_v = rng.randint(0, 15)
             lim_v = rng.randint(idx_v + 1, 63)
@@ -145,6 +187,29 @@ def generate_stream(seed: int, count: int) -> List[int]:
             words.append(enc_i(lim_v, 0, 0x0, 29, 0x13))  # x29 = limit
             f3 = rng.choice([defs.FUNCT3_FMX_BCHK, defs.FUNCT3_FMX_BCHKR])
             words.append(enc_r(0x00, 29, 28, f3, rd, defs.OP_CUSTOM0))
+        elif kind == 10:
+            if core == "c210":
+                f7, f3 = rng.choice(m_ops)
+                words.append(enc_r(f7, rs2, rs1, f3, rd, 0x33))
+            else:
+                # c320: Zba/Zbb/Zbs instruction
+                f7, f3 = rng.choice(bitmanip_ops)
+                words.append(enc_r(f7, rs2, rs1, f3, rd, 0x33))
+        else:
+            if core == "c210":
+                # c210: Zba/Zbb/Zbs instruction
+                f7, f3 = rng.choice(bitmanip_ops)
+                words.append(enc_r(f7, rs2, rs1, f3, rd, 0x33))
+            else:
+                # c320: safe forward taken/not-taken branch skipping 1 or 2 ALU ops
+                skip_n = rng.choice([1, 2])
+                f3 = rng.choice(branch_f3s)
+                words.append(enc_b((skip_n + 1) * 4, rs2, rs1, f3))
+                for _ in range(skip_n):
+                    t_rd = rng.randint(1, 29)
+                    t_rs1 = rng.randint(0, 29)
+                    t_imm = rng.randint(-128, 127)
+                    words.append(enc_i(t_imm, t_rs1, 0x0, t_rd, 0x13))
 
     # Fold x1..x29 into x1 via XOR to produce TOHOST signature
     for r in range(2, 30):
@@ -194,20 +259,26 @@ def parse_rtl_regs(path: pathlib.Path) -> Dict[str, int]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="FMX-DF v2 Golden ISS vs RTL Difftest driver")
+    ap.add_argument(
+        "--core",
+        choices=["c110", "c210", "c320"],
+        default="c110",
+        help="Target FMX core profile (default: c110)",
+    )
     ap.add_argument("--seed", type=int, default=20270101, help="PRNG seed")
     ap.add_argument("--count", type=int, default=300, help="Number of random instruction groups")
     ap.add_argument("--hex-out", type=pathlib.Path, help="Output byte-per-line hex path")
     ap.add_argument("--rtl-regs", type=pathlib.Path, help="RTL register dump to compare against ISS")
     args = ap.parse_args()
 
-    words = generate_stream(args.seed, args.count)
+    words = generate_stream(args.seed, args.count, core=args.core)
     golden = run_golden(words)
 
     if args.hex_out:
         write_byte_hex(words, args.hex_out)
 
     print(
-        f"DIFFTEST_GOLDEN: seed={args.seed} inst_words={len(words)} "
+        f"DIFFTEST_GOLDEN: core={args.core} seed={args.seed} inst_words={len(words)} "
         f"expected_tohost=0x{golden['TOHOST']:08x}"
     )
 
@@ -223,7 +294,7 @@ def main() -> int:
             print("FAIL: Difftest register mismatch detected:")
             print("\n".join(mismatches))
             return 1
-        print(f"PASS: FMX-C110 Difftest matched all 32 GPRs + TOHOST (0x{golden['TOHOST']:08x})")
+        print(f"PASS: FMX-{args.core.upper()} Difftest matched all 32 GPRs + TOHOST (0x{golden['TOHOST']:08x})")
     return 0
 
 
