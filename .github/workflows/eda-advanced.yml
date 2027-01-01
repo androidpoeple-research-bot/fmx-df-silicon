@@ -211,7 +211,7 @@ jobs:
             write_verilog -noattr out/fmx_nano_top_gl.v
           " | tee out/gls_synth.log
 
-          grep -q '\$_NAND_' out/fmx_nano_top_gl.v
+          grep -Fq "_NAND_" out/fmx_nano_top_gl.v
           YOSYS_DATDIR="$(yosys-config --datdir)"
           SIMCELLS="${YOSYS_DATDIR}/simcells.v"
           test -f "${SIMCELLS}"
