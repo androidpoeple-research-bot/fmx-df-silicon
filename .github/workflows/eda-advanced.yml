@@ -1,0 +1,339 @@
+name: FMX-DF Cloud EDA Advanced Suite (Bare-Metal C, Difftest, GLS & VCD Power)
+
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: "Which advanced cloud EDA suite to run"
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - baremetal-c-bench
+          - random-difftest
+          - gate-level-sim
+          - vcd-workload-power
+      difftest_seed:
+        description: "PRNG seed for Golden ISS vs RTL Difftest"
+        required: false
+        default: "20270101"
+        type: string
+      difftest_count:
+        description: "Random instruction groups for Difftest"
+        required: false
+        default: "300"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  baremetal-c-bench:
+    name: Bare-Metal RV32IC C Benchmark (FMX-C110)
+    if: ${{ inputs.suite == 'all' || inputs.suite == 'baremetal-c-bench' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install RISC-V bare-metal GCC toolchain and Verilator
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-riscv64-unknown-elf verilator
+
+      - name: Cross-compile C microbenchmark and execute on FMX-C110 Verilator RTL
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          riscv64-unknown-elf-gcc \
+            -march=rv32ic -mabi=ilp32 -O2 -ffreestanding -nostdlib -nostartfiles \
+            -Wl,-T,bench/link.ld \
+            bench/start.S bench/fmx_microbench.c -o out/fmx_microbench.elf
+          riscv64-unknown-elf-objcopy -O binary out/fmx_microbench.elf out/fmx_microbench.bin
+          riscv64-unknown-elf-size out/fmx_microbench.elf | tee out/bench_size.log
+          python3 - out/fmx_microbench.bin out/fmx_microbench.hex << 'PYEOF'
+          import pathlib, sys
+          data = pathlib.Path(sys.argv[1]).read_bytes()
+          pathlib.Path(sys.argv[2]).write_text("\n".join(f"{b:02x}" for b in data) + "\n", encoding="utf-8")
+          print(f"Generated {len(data)} bytes hex image: {sys.argv[2]}")
+          PYEOF
+
+          V2_LEAVES=(
+            rtl/v2/fmx_v2_rvc_dec.v
+            rtl/v2/fmx_v2_alu_bchk.v
+            rtl/v2/fmx_v2_csr_epoch.v
+          )
+          verilator --binary --timing --top-module tb_fmx_c110_runner --timescale 1ns/1ps \
+            -Wno-TIMESCALEMOD -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNOPTFLAT -Wno-BLKSEQ -Wno-INITIALDLY -Wno-LATCH \
+            -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Wno-VARHIDDEN -Wno-SYNCASYNCNET \
+            -Wno-EOFNEWLINE -Wno-CASEINCOMPLETE -Wno-UNSIGNED -Wno-PINCONNECTEMPTY \
+            --Mdir out/obj_bench \
+            "${V2_LEAVES[@]}" rtl/v2/fmx_nano_top.v tb/tb_fmx_c110_runner.v
+          ./out/obj_bench/Vtb_fmx_c110_runner +HEX=out/fmx_microbench.hex +EXP_SIG=d1187fae +MAX_CYC=200000 \
+            | tee out/baremetal_bench.log
+          grep -q "PASS: tb_fmx_c110_runner" out/baremetal_bench.log
+
+          python3 - out/baremetal_bench.log << 'PYEOF'
+          import re, sys
+          txt = open(sys.argv[1], encoding="utf-8").read()
+          m = re.search(r"cycles=(\d+)\s+retired=(\d+)", txt)
+          if m:
+              cyc, ret = int(m.group(1)), int(m.group(2))
+              ipc = ret / max(1, cyc)
+              print(f"FMX-C110 Bare-Metal C Real IPC: {ipc:.4f} (retired={ret}, cycles={cyc})")
+          PYEOF
+
+      - name: Write benchmark summary
+        run: |
+          {
+            echo "### Bare-Metal RV32IC C Benchmark (FMX-C110)"
+            echo '```text'
+            cat out/bench_size.log
+            cat out/baremetal_bench.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: baremetal-c-bench
+          path: |
+            out/fmx_microbench.elf
+            out/fmx_microbench.hex
+            out/baremetal_bench.log
+            out/bench_size.log
+          retention-days: 14
+
+  random-difftest:
+    name: Golden ISS vs RTL Random Difftest (FMX-C110)
+    if: ${{ inputs.suite == 'all' || inputs.suite == 'random-difftest' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Verilator
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq verilator
+
+      - name: Run Golden ISS vs Verilator RTL lockstep Difftest
+        env:
+          DT_SEED: ${{ inputs.difftest_seed }}
+          DT_COUNT: ${{ inputs.difftest_count }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          python3 scripts/run_v2_difftest.py \
+            --seed "${DT_SEED}" \
+            --count "${DT_COUNT}" \
+            --hex-out out/difftest.hex | tee out/difftest_golden.log
+
+          V2_LEAVES=(
+            rtl/v2/fmx_v2_rvc_dec.v
+            rtl/v2/fmx_v2_alu_bchk.v
+            rtl/v2/fmx_v2_csr_epoch.v
+          )
+          verilator --binary --timing --top-module tb_fmx_c110_runner --timescale 1ns/1ps \
+            -Wno-TIMESCALEMOD -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNOPTFLAT -Wno-BLKSEQ -Wno-INITIALDLY -Wno-LATCH \
+            -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Wno-VARHIDDEN -Wno-SYNCASYNCNET \
+            -Wno-EOFNEWLINE -Wno-CASEINCOMPLETE -Wno-UNSIGNED -Wno-PINCONNECTEMPTY \
+            --Mdir out/obj_difftest \
+            "${V2_LEAVES[@]}" rtl/v2/fmx_nano_top.v tb/tb_fmx_c110_runner.v
+          ./out/obj_difftest/Vtb_fmx_c110_runner \
+            +HEX=out/difftest.hex \
+            +DUMP_REGS=out/rtl_regs.txt \
+            +MAX_CYC=200000 | tee out/difftest_rtl.log
+          grep -q "PASS: tb_fmx_c110_runner" out/difftest_rtl.log
+
+          python3 scripts/run_v2_difftest.py \
+            --seed "${DT_SEED}" \
+            --count "${DT_COUNT}" \
+            --rtl-regs out/rtl_regs.txt | tee out/difftest_verify.log
+          grep -q "PASS: FMX-C110 Difftest" out/difftest_verify.log
+
+      - name: Write Difftest summary
+        run: |
+          {
+            echo "### Golden ISS vs RTL Random Difftest (FMX-C110)"
+            echo '```text'
+            cat out/difftest_rtl.log
+            cat out/difftest_verify.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Difftest artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: random-difftest
+          path: out/*.log
+          retention-days: 14
+
+  gate-level-sim:
+    name: Nangate45 Gate-Level Netlist Simulation (GLS)
+    if: ${{ inputs.suite == 'all' || inputs.suite == 'gate-level-sim' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Yosys, Icarus Verilog, RISC-V GCC and curl
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq yosys iverilog gcc-riscv64-unknown-elf curl
+
+      - name: Synthesize FMX-C110 to Nangate45 gate-level netlist and run GLS
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          BASE_URL="https://raw.githubusercontent.com/The-OpenROAD-Project/OpenROAD-flow-scripts/master/flow/platforms/nangate45"
+          curl -fsSL --retry 3 "${BASE_URL}/lib/NangateOpenCellLibrary_typical.lib" -o /tmp/nangate45.lib
+          curl -fsSL --retry 3 "${BASE_URL}/verilog/NangateOpenCellLibrary.v" -o /tmp/NangateOpenCellLibrary.v
+
+          riscv64-unknown-elf-gcc \
+            -march=rv32ic -mabi=ilp32 -O2 -ffreestanding -nostdlib -nostartfiles \
+            -Wl,-T,bench/link.ld \
+            bench/start.S bench/fmx_microbench.c -o out/fmx_microbench.elf
+          riscv64-unknown-elf-objcopy -O binary out/fmx_microbench.elf out/fmx_microbench.bin
+          python3 - out/fmx_microbench.bin out/fmx_microbench.hex << 'PYEOF'
+          import pathlib, sys
+          data = pathlib.Path(sys.argv[1]).read_bytes()
+          pathlib.Path(sys.argv[2]).write_text("\n".join(f"{b:02x}" for b in data) + "\n", encoding="utf-8")
+          PYEOF
+
+          yosys -p "
+            read_verilog rtl/v2/fmx_v2_rvc_dec.v rtl/v2/fmx_v2_alu_bchk.v rtl/v2/fmx_v2_csr_epoch.v rtl/v2/fmx_nano_top.v;
+            synth -top fmx_nano_top -flatten -noabc;
+            dfflibmap -liberty /tmp/nangate45.lib;
+            abc -liberty /tmp/nangate45.lib;
+            opt_clean -purge;
+            stat -liberty /tmp/nangate45.lib;
+            write_verilog -noattr out/fmx_nano_top_gl.v
+          " | tee out/gls_synth.log
+
+          iverilog -g2005 -gno-specify -DNO_HIER_REGS -DFUNCTIONAL \
+            -o out/tb_gls.vvp \
+            /tmp/NangateOpenCellLibrary.v out/fmx_nano_top_gl.v tb/tb_fmx_c110_runner.v
+          vvp out/tb_gls.vvp +HEX=out/fmx_microbench.hex +EXP_SIG=d1187fae +MAX_CYC=200000 \
+            | tee out/gls_sim.log
+          grep -q "PASS: tb_fmx_c110_runner" out/gls_sim.log
+
+      - name: Write GLS summary
+        run: |
+          {
+            echo "### Nangate45 Gate-Level Netlist Simulation (FMX-C110)"
+            echo '```text'
+            grep -E "Number of cells:|Chip area for module" out/gls_synth.log | tail -n 6 || true
+            cat out/gls_sim.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload GLS artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gate-level-sim
+          path: |
+            out/gls_synth.log
+            out/gls_sim.log
+          retention-days: 14
+
+  vcd-workload-power:
+    name: Workload-Driven VCD Toggle & Dynamic Power Audit
+    if: ${{ inputs.suite == 'all' || inputs.suite == 'vcd-workload-power' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Yosys, Icarus Verilog, RISC-V GCC and curl
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq yosys iverilog gcc-riscv64-unknown-elf curl
+
+      - name: Capture active-workload VCD and compute Nangate45 dynamic power
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          curl -fsSL --retry 3 \
+            "https://raw.githubusercontent.com/The-OpenROAD-Project/OpenROAD-flow-scripts/master/flow/platforms/nangate45/lib/NangateOpenCellLibrary_typical.lib" \
+            -o /tmp/nangate45.lib
+
+          riscv64-unknown-elf-gcc \
+            -march=rv32ic -mabi=ilp32 -O2 -ffreestanding -nostdlib -nostartfiles \
+            -Wl,-T,bench/link.ld \
+            bench/start.S bench/fmx_microbench.c -o out/fmx_microbench.elf
+          riscv64-unknown-elf-objcopy -O binary out/fmx_microbench.elf out/fmx_microbench.bin
+          python3 - out/fmx_microbench.bin out/fmx_microbench.hex << 'PYEOF'
+          import pathlib, sys
+          data = pathlib.Path(sys.argv[1]).read_bytes()
+          pathlib.Path(sys.argv[2]).write_text("\n".join(f"{b:02x}" for b in data) + "\n", encoding="utf-8")
+          PYEOF
+
+          yosys -q -p "
+            read_verilog rtl/v2/fmx_v2_rvc_dec.v rtl/v2/fmx_v2_alu_bchk.v rtl/v2/fmx_v2_csr_epoch.v rtl/v2/fmx_nano_top.v;
+            synth -top fmx_nano_top -flatten -noabc;
+            dfflibmap -liberty /tmp/nangate45.lib;
+            abc -liberty /tmp/nangate45.lib;
+            stat -liberty /tmp/nangate45.lib
+          " > out/power_synth.log
+
+          iverilog -g2005 -o out/tb_pwr.vvp \
+            rtl/v2/fmx_v2_rvc_dec.v rtl/v2/fmx_v2_alu_bchk.v rtl/v2/fmx_v2_csr_epoch.v \
+            rtl/v2/fmx_nano_top.v tb/tb_fmx_c110_runner.v
+          vvp out/tb_pwr.vvp +HEX=out/fmx_microbench.hex +EXP_SIG=d1187fae +VCD=out/workload.vcd +MAX_CYC=200000 \
+            | tee out/power_sim.log
+          grep -q "PASS: tb_fmx_c110_runner" out/power_sim.log
+
+          python3 scripts/vcd_power_report.py \
+            --vcd out/workload.vcd \
+            --yosys-log out/power_synth.log \
+            --freq-mhz 504.3 | tee out/vcd_power_report.log
+          grep -q "PASS: vcd_power_report" out/vcd_power_report.log
+          rm -f out/workload.vcd out/tb_pwr.vvp
+
+      - name: Write VCD power summary
+        run: |
+          {
+            echo "### Workload-Driven VCD Dynamic Power Audit (FMX-C110)"
+            echo '```text'
+            cat out/vcd_power_report.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload VCD power report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vcd-workload-power
+          path: out/*.log
+          retention-days: 14
+
+  advanced-gate:
+    name: Advanced Cloud EDA Gate
+    needs: [baremetal-c-bench, random-difftest, gate-level-sim, vcd-workload-power]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify all selected advanced EDA suites passed
+        env:
+          RES_BENCH: ${{ needs.baremetal-c-bench.result }}
+          RES_DIFF: ${{ needs.random-difftest.result }}
+          RES_GLS: ${{ needs.gate-level-sim.result }}
+          RES_PWR: ${{ needs.vcd-workload-power.result }}
+        run: |
+          set -euo pipefail
+          echo "baremetal-c-bench=${RES_BENCH} random-difftest=${RES_DIFF} gate-level-sim=${RES_GLS} vcd-workload-power=${RES_PWR}"
+          for pair in "baremetal-c-bench:${RES_BENCH}" "random-difftest:${RES_DIFF}" "gate-level-sim:${RES_GLS}" "vcd-workload-power:${RES_PWR}"; do
+            name="${pair%%:*}"
+            res="${pair#*:}"
+            if [ "${res}" != "success" ] && [ "${res}" != "skipped" ]; then
+              echo "::error::${name} failed (${res})"
+              exit 1
+            fi
+          done
+          echo "Advanced Cloud EDA Gate passed."
