@@ -1,0 +1,158 @@
+{
+  "schema_version": "2.0.0",
+  "release_tag": "v2026.12.31-isa2.0",
+  "epoch": {
+    "width_bits": 16,
+    "reset_value": 1,
+    "min_valid": 1,
+    "max_valid": 65535,
+    "wrap_target": 1
+  },
+  "opcodes": {
+    "custom_0": {
+      "name": "OP_CUSTOM0",
+      "value": "0x0B",
+      "binary": "0001011",
+      "width_bits": 7,
+      "instructions": [
+        {
+          "name": "FMX.BCHK",
+          "macro": "FUNCT3_FMX_BCHK",
+          "funct3": "0x0",
+          "funct3_bin": "000",
+          "alu_op": "ALU_BCHK",
+          "summary": "Unsigned index check (rs1 >= rs2 traps FMX_BOUNDS); rd = rs1"
+        },
+        {
+          "name": "FMX.BCHKR",
+          "macro": "FUNCT3_FMX_BCHKR",
+          "funct3": "0x1",
+          "funct3_bin": "001",
+          "alu_op": "ALU_BCHKR",
+          "summary": "Unsigned range check (rs1 > rs2 traps FMX_BOUNDS); rd = rs2 - rs1"
+        },
+        {
+          "name": "FMX.BCHK_SPAN",
+          "macro": "FUNCT3_FMX_BCHK_SPAN",
+          "funct3": "0x2",
+          "funct3_bin": "010",
+          "alu_op": "ALU_BCHK_SPAN",
+          "summary": "33-bit carry-safe span check (rs1 + width > limit traps FMX_BOUNDS)"
+        },
+        {
+          "name": "FMX.EPREV",
+          "macro": "FUNCT3_FMX_EPREV",
+          "funct3": "0x3",
+          "funct3_bin": "011",
+          "alu_op": null,
+          "summary": "Atomic drain and mepoch_active advance (0 auto-increments skipping 0)"
+        }
+      ]
+    },
+    "custom_1": {
+      "name": "OP_CUSTOM1",
+      "value": "0x2B",
+      "binary": "0101011",
+      "width_bits": 7,
+      "instructions": [
+        {
+          "name": "FMX.MACQ31",
+          "macro": "FUNCT3_FMX_MACQ31",
+          "funct3": "0x0",
+          "funct3_bin": "000",
+          "alu_op": null,
+          "summary": "Signed Q1.31 saturating multiply-accumulate into rd"
+        },
+        {
+          "name": "FMX.QADD32",
+          "macro": "FUNCT3_FMX_QADD32",
+          "funct3": "0x1",
+          "funct3_bin": "001",
+          "alu_op": null,
+          "summary": "Signed 32-bit saturating add"
+        },
+        {
+          "name": "FMX.QSUB32",
+          "macro": "FUNCT3_FMX_QSUB32",
+          "funct3": "0x2",
+          "funct3_bin": "010",
+          "alu_op": null,
+          "summary": "Signed 32-bit saturating subtract"
+        },
+        {
+          "name": "FMX.DOT4S8",
+          "macro": "FUNCT3_FMX_DOT4S8",
+          "funct3": "0x3",
+          "funct3_bin": "011",
+          "alu_op": null,
+          "summary": "4-lane signed int8 dot product accumulate into rd"
+        }
+      ]
+    }
+  },
+  "alu_ops": [
+    { "name": "ALU_ADD", "value": 0, "group": "RV32I" },
+    { "name": "ALU_SUB", "value": 1, "group": "RV32I" },
+    { "name": "ALU_SLL", "value": 2, "group": "RV32I" },
+    { "name": "ALU_SLT", "value": 3, "group": "RV32I" },
+    { "name": "ALU_SLTU", "value": 4, "group": "RV32I" },
+    { "name": "ALU_XOR", "value": 5, "group": "RV32I" },
+    { "name": "ALU_SRL", "value": 6, "group": "RV32I" },
+    { "name": "ALU_SRA", "value": 7, "group": "RV32I" },
+    { "name": "ALU_OR", "value": 8, "group": "RV32I" },
+    { "name": "ALU_AND", "value": 9, "group": "RV32I" },
+    { "name": "ALU_SH1ADD", "value": 10, "group": "Zba" },
+    { "name": "ALU_SH2ADD", "value": 11, "group": "Zba" },
+    { "name": "ALU_SH3ADD", "value": 12, "group": "Zba" },
+    { "name": "ALU_ANDN", "value": 13, "group": "Zbb" },
+    { "name": "ALU_ORN", "value": 14, "group": "Zbb" },
+    { "name": "ALU_XNOR", "value": 15, "group": "Zbb" },
+    { "name": "ALU_MIN", "value": 16, "group": "Zbb" },
+    { "name": "ALU_MAX", "value": 17, "group": "Zbb" },
+    { "name": "ALU_MINU", "value": 18, "group": "Zbb" },
+    { "name": "ALU_MAXU", "value": 19, "group": "Zbb" },
+    { "name": "ALU_BSET", "value": 20, "group": "Zbs" },
+    { "name": "ALU_BCLR", "value": 21, "group": "Zbs" },
+    { "name": "ALU_BINV", "value": 22, "group": "Zbs" },
+    { "name": "ALU_BEXT", "value": 23, "group": "Zbs" },
+    { "name": "ALU_BCHK", "value": 24, "group": "custom-0" },
+    { "name": "ALU_BCHKR", "value": 25, "group": "custom-0" },
+    { "name": "ALU_BCHK_SPAN", "value": 26, "group": "custom-0" }
+  ],
+  "csrs": [
+    { "name": "CSR_FFLAGS", "addr": "0x001", "reset": "0x00000000", "desc": "FP exception flags {NV, DZ, OF, UF, NX}" },
+    { "name": "CSR_MSTATUS", "addr": "0x300", "reset": "0x00001800", "desc": "Machine status (MIE[3], MPIE[7], MPP[12:11])" },
+    { "name": "CSR_MTVEC", "addr": "0x305", "reset": "0x00000000", "desc": "Machine trap vector base and mode" },
+    { "name": "CSR_MEPC", "addr": "0x341", "reset": "0x00000000", "desc": "Machine exception PC (bit 0 hardwired 0)" },
+    { "name": "CSR_MCAUSE", "addr": "0x342", "reset": "0x00000000", "desc": "Machine trap cause code" },
+    { "name": "CSR_MTVAL", "addr": "0x343", "reset": "0x00000000", "desc": "Machine trap value" },
+    { "name": "CSR_MEPOCH_ACTIVE", "addr": "0x7C0", "reset": "0x00000001", "desc": "Active 16-bit epoch (0 forbidden, coerced to 1)" },
+    { "name": "CSR_MTRAP_FMX", "addr": "0x7C1", "reset": "0x00000000", "desc": "FMX trap latch {cause[15:0], epoch[15:0]}" },
+    { "name": "CSR_MCAP_ID", "addr": "0x7C2", "reset": "0x00000000", "desc": "Active Capability Register File ID" },
+    { "name": "CSR_MCYCLE", "addr": "0xB00", "reset": "0x00000000", "desc": "Lower 32 bits of cycle counter" },
+    { "name": "CSR_MINSTRET", "addr": "0xB02", "reset": "0x00000000", "desc": "Lower 32 bits of retired instruction counter" }
+  ],
+  "causes": [
+    { "name": "CAUSE_FMX_BOUNDS", "code": "0x18", "desc": "BCHK/BCHKR/BCHK_SPAN or arena bounds fault" },
+    { "name": "CAUSE_FMX_EPOCH", "code": "0x19", "desc": "Epoch mismatch on memory or Cap-NoC response" },
+    { "name": "CAUSE_FMX_CAP_REVOKED", "code": "0x1A", "desc": "Access targets a revoked capability or epoch" },
+    { "name": "CAUSE_FMX_CAP_PERM", "code": "0x1B", "desc": "Capability permission or Zcmp fault" }
+  ],
+  "noc_status": [
+    { "name": "NOC_STATUS_OK", "code": 0, "desc": "Transaction succeeded" },
+    { "name": "NOC_STATUS_ERR_CAP_INVALID", "code": 1, "desc": "Invalid or unallocated capability ID" },
+    { "name": "NOC_STATUS_ERR_CAP_EPOCH", "code": 2, "desc": "Capability epoch mismatch" },
+    { "name": "NOC_STATUS_ERR_CAP_BOUNDS", "code": 3, "desc": "Address or burst exceeds capability bounds" },
+    { "name": "NOC_STATUS_ERR_CAP_PERM", "code": 4, "desc": "Capability RWX or owner permission denied" },
+    { "name": "NOC_STATUS_ERR_UNMAPPED", "code": 5, "desc": "Address does not match any slave window" },
+    { "name": "NOC_STATUS_ERR_SLAVE", "code": 6, "desc": "Target slave returned bus error" },
+    { "name": "NOC_STATUS_ERR_CAP_SCRUB", "code": 7, "desc": "Capability locked pending epoch-wrap scrub" }
+  ],
+  "memory_map": [
+    { "name": "S0", "macro": "MEM_S0", "base": "0x00000000", "end": "0x000FFFFF", "desc": "On-chip SRAM window (1 MB slot / 256 KB SRAM)" },
+    { "name": "S1_OPI", "macro": "MEM_S1_OPI", "base": "0x10000000", "end": "0x1FFFFFFF", "desc": "External OPI PSRAM window (256 MB)" },
+    { "name": "S1_QSPI", "macro": "MEM_S1_QSPI", "base": "0x20000000", "end": "0x2FFFFFFF", "desc": "External QSPI Flash XIP window (256 MB)" },
+    { "name": "S2_PERIPH", "macro": "MEM_S2_PERIPH", "base": "0x40000000", "end": "0x400FFFFF", "desc": "Peripherals and CSR window (1 MB)" },
+    { "name": "S3_ACCEL", "macro": "MEM_S3_ACCEL", "base": "0x50000000", "end": "0x500FFFFF", "desc": "Accelerators window (GPU 0x50000000, BB 0x50080000)" }
+  ]
+}

@@ -1,6 +1,6 @@
 `timescale 1ns/1ps
 // FMX-DF CPU Family v2 — M-Extension + custom-1 DSP + Real IEEE-754 binary32 FPU
-// 2-stage pipelined MUL/DSP/FMUL_S (shared 4x17x17 partial-product array),
+// 3-stage pipelined MUL/DSP/FMUL_S (shared 4x17x17 partial-product array -> recombine -> norm/RNE/select),
 // 3-stage pipelined FADD_S/FSUB_S (Order -> Align+Add -> LZC+RNE),
 // + 32-cycle iterative restoring divider.
 // Strict Verilog-2005 (zero SystemVerilog constructs, zero inferred latches).
@@ -272,24 +272,42 @@ module fmx_v2_dsp_fpu (
     reg [27:0] s1b_fa_raw_sum_q;
 
     // -------------------------------------------------------------------------
-    // Stage 2: Recombine 64-bit Product, Saturating MAC, DOT4S8, FADD/FMUL Norm+RNE
+    // Stage 2A: Recombine 64-bit Partial-Product Sum & DOT4S8 Reduction
+    // (Splits critical path s1_pp_lh_q -> resp_data_q across two pipeline stages)
     // -------------------------------------------------------------------------
     wire [63:0] s2_mul64 = {{30{s1_pp_ll_q[33]}}, s1_pp_ll_q}
                          + {{14{s1_pp_lh_q[33]}}, s1_pp_lh_q, 16'd0}
                          + {{14{s1_pp_hl_q[33]}}, s1_pp_hl_q, 16'd0}
                          + {s1_pp_hh_q[31:0], 32'd0};
 
-    wire [31:0]        s2_q31_prod = s1_q31_min_edge_q ? 32'h7FFF_FFFF : s2_mul64[62:31];
-    wire signed [32:0] s2_macq_ext = $signed({s1_acc_q[31], s1_acc_q}) + $signed({s2_q31_prod[31], s2_q31_prod});
-    wire [31:0]        s2_macq_res = (s2_macq_ext > 33'sh0_7FFF_FFFF) ? 32'h7FFF_FFFF :
-                                     (s2_macq_ext < -33'sh0_8000_0000) ? 32'h8000_0000 :
-                                     s2_macq_ext[31:0];
-
     wire signed [31:0] s2_dot4_sum = $signed(s1_acc_q)
                                    + {{16{s1_d0_q[15]}}, s1_d0_q}
                                    + {{16{s1_d1_q[15]}}, s1_d1_q}
                                    + {{16{s1_d2_q[15]}}, s1_d2_q}
                                    + {{16{s1_d3_q[15]}}, s1_d3_q};
+
+    // Stage 2A Pipeline Registers (MUL/DSP/FMUL_S)
+    reg               s2a_valid_q;
+    reg [3:0]         s2a_op_q;
+    reg [63:0]        s2a_mul64_q;
+    reg [31:0]        s2a_acc_q;
+    reg               s2a_q31_min_edge_q;
+    reg [31:0]        s2a_qres_q;
+    reg signed [31:0] s2a_dot4_sum_q;
+    reg               s2a_fm_special_q;
+    reg [31:0]        s2a_fm_special_res_q;
+    reg [4:0]         s2a_fm_special_flags_q;
+    reg               s2a_fm_sign_q;
+    reg signed [9:0]  s2a_fm_exp_q;
+
+    // -------------------------------------------------------------------------
+    // Stage 2B: Saturating MACQ31, Final Select, FMUL_S & FADD/FSUB Norm+RNE
+    // -------------------------------------------------------------------------
+    wire [31:0]        s2_q31_prod = s2a_q31_min_edge_q ? 32'h7FFF_FFFF : s2a_mul64_q[62:31];
+    wire signed [32:0] s2_macq_ext = $signed({s2a_acc_q[31], s2a_acc_q}) + $signed({s2_q31_prod[31], s2_q31_prod});
+    wire [31:0]        s2_macq_res = (s2_macq_ext > 33'sh0_7FFF_FFFF) ? 32'h7FFF_FFFF :
+                                     (s2_macq_ext < -33'sh0_8000_0000) ? 32'h8000_0000 :
+                                     s2_macq_ext[31:0];
 
     // Function: full leading-zero count over 28-bit normalized sum/diff vector
     function [4:0] lzc28;
@@ -401,11 +419,11 @@ module fmx_v2_dsp_fpu (
         end
     end
 
-    // Stage 2: FMUL_S Normalize + RNE Round + Pack (reuses s2_mul64[47:0])
+    // Stage 2B: FMUL_S Normalize + RNE Round + Pack (reads s2a_mul64_q[47:0])
     reg [31:0] s2_fmul_res;
     reg [4:0]  s2_fmul_flags;
 
-    wire [47:0] fm_prod = s2_mul64[47:0];
+    wire [47:0] fm_prod = s2a_mul64_q[47:0];
     reg [23:0] fm_mant_pre;
     reg [24:0] fm_mant_rnd;
     reg signed [9:0] fm_exp_adj;
@@ -416,7 +434,7 @@ module fmx_v2_dsp_fpu (
         s2_fmul_flags = 5'd0;
         fm_mant_pre   = 24'd0;
         fm_mant_rnd   = 25'd0;
-        fm_exp_adj    = s1_fm_exp_q;
+        fm_exp_adj    = s2a_fm_exp_q;
         fm_g          = 1'b0;
         fm_r          = 1'b0;
         fm_s          = 1'b0;
@@ -424,22 +442,22 @@ module fmx_v2_dsp_fpu (
         fm_rup        = 1'b0;
         fm_inexact    = 1'b0;
 
-        if (s1_fm_special_q) begin
-            s2_fmul_res   = s1_fm_special_res_q;
-            s2_fmul_flags = s1_fm_special_flags_q;
+        if (s2a_fm_special_q) begin
+            s2_fmul_res   = s2a_fm_special_res_q;
+            s2_fmul_flags = s2a_fm_special_flags_q;
         end else begin
             if (fm_prod[47]) begin
                 fm_mant_pre = fm_prod[47:24];
                 fm_g        = fm_prod[23];
                 fm_r        = fm_prod[22];
                 fm_s        = |fm_prod[21:0];
-                fm_exp_adj  = s1_fm_exp_q + 10'sd1;
+                fm_exp_adj  = s2a_fm_exp_q + 10'sd1;
             end else begin
                 fm_mant_pre = fm_prod[46:23];
                 fm_g        = fm_prod[22];
                 fm_r        = fm_prod[21];
                 fm_s        = |fm_prod[20:0];
-                fm_exp_adj  = s1_fm_exp_q;
+                fm_exp_adj  = s2a_fm_exp_q;
             end
 
             fm_lsb      = fm_mant_pre[0];
@@ -453,20 +471,20 @@ module fmx_v2_dsp_fpu (
             end
 
             if (fm_exp_adj >= 10'sd255) begin
-                s2_fmul_res   = {s1_fm_sign_q, 8'hFF, 23'd0};
+                s2_fmul_res   = {s2a_fm_sign_q, 8'hFF, 23'd0};
                 s2_fmul_flags = 5'b00101; // OF | NX
             end else if (fm_exp_adj <= 10'sd0) begin
-                s2_fmul_res   = {s1_fm_sign_q, 31'd0};
+                s2_fmul_res   = {s2a_fm_sign_q, 31'd0};
                 s2_fmul_flags = {3'b000, fm_inexact, fm_inexact};
             end else begin
-                s2_fmul_res   = {s1_fm_sign_q, fm_exp_adj[7:0], fm_mant_rnd[22:0]};
+                s2_fmul_res   = {s2a_fm_sign_q, fm_exp_adj[7:0], fm_mant_rnd[22:0]};
                 s2_fmul_flags = {4'b0000, fm_inexact};
             end
         end
     end
 
     // -------------------------------------------------------------------------
-    // Sequential Control: 2-cycle MUL/DSP/FMUL, 3-cycle FADD/FSUB, 32-cycle DIV
+    // Sequential Control: 3-cycle MUL/DSP/FMUL & FADD/FSUB, 32-cycle DIV
     // -------------------------------------------------------------------------
     reg        busy_q;
     reg        resp_valid_q;
@@ -500,7 +518,7 @@ module fmx_v2_dsp_fpu (
     wire [31:0] final_quot = div_q_neg_q ? (32'd0 - next_quot) : next_quot;
     wire [31:0] final_rem  = div_r_neg_q ? (32'd0 - next_rem)  : next_rem;
 
-    assign busy       = busy_q || s1_valid_q || s1b_valid_q;
+    assign busy       = busy_q || s1_valid_q || s1b_valid_q || s2a_valid_q;
     assign resp_valid = resp_valid_q;
     assign resp_data  = resp_data_q;
     assign fflags     = fflags_q;
@@ -542,6 +560,18 @@ module fmx_v2_dsp_fpu (
             s1b_fa_big_sign_q      <= 1'b0;
             s1b_fa_big_exp_q       <= 8'd0;
             s1b_fa_raw_sum_q       <= 28'd0;
+            s2a_valid_q            <= 1'b0;
+            s2a_op_q               <= 4'd0;
+            s2a_mul64_q            <= 64'd0;
+            s2a_acc_q              <= 32'd0;
+            s2a_q31_min_edge_q     <= 1'b0;
+            s2a_qres_q             <= 32'd0;
+            s2a_dot4_sum_q         <= 32'sd0;
+            s2a_fm_special_q       <= 1'b0;
+            s2a_fm_special_res_q   <= 32'd0;
+            s2a_fm_special_flags_q <= 5'd0;
+            s2a_fm_sign_q          <= 1'b0;
+            s2a_fm_exp_q           <= 10'sd0;
             resp_valid_q           <= 1'b0;
             resp_data_q            <= 32'd0;
             fflags_q               <= 5'd0;
@@ -579,6 +609,40 @@ module fmx_v2_dsp_fpu (
                 resp_valid_q <= 1'b1;
                 resp_data_q  <= s2_fadd_res;
                 fflags_q     <= s2_fadd_flags;
+            end else if (s2a_valid_q) begin
+                // Stage 2B completion for MUL/DSP/FMUL_S
+                s2a_valid_q  <= 1'b0;
+                resp_valid_q <= 1'b1;
+                case (s2a_op_q)
+                    OP_MUL: begin
+                        resp_data_q <= s2a_mul64_q[31:0];
+                        fflags_q    <= 5'd0;
+                    end
+                    OP_MULH, OP_MULHU: begin
+                        resp_data_q <= s2a_mul64_q[63:32];
+                        fflags_q    <= 5'd0;
+                    end
+                    OP_MACQ31: begin
+                        resp_data_q <= s2_macq_res;
+                        fflags_q    <= 5'd0;
+                    end
+                    OP_QADD32, OP_QSUB32: begin
+                        resp_data_q <= s2a_qres_q;
+                        fflags_q    <= 5'd0;
+                    end
+                    OP_DOT4S8: begin
+                        resp_data_q <= s2a_dot4_sum_q;
+                        fflags_q    <= 5'd0;
+                    end
+                    OP_FMUL_S: begin
+                        resp_data_q <= s2_fmul_res;
+                        fflags_q    <= s2_fmul_flags;
+                    end
+                    default: begin
+                        resp_data_q <= 32'd0;
+                        fflags_q    <= 5'd0;
+                    end
+                endcase
             end else if (s1_valid_q) begin
                 s1_valid_q <= 1'b0;
                 if (s1_op_q == OP_FADD_S || s1_op_q == OP_FSUB_S) begin
@@ -591,38 +655,19 @@ module fmx_v2_dsp_fpu (
                     s1b_fa_big_exp_q       <= s1_fa_big_exp_q;
                     s1b_fa_raw_sum_q       <= fa_s1b_raw_sum;
                 end else begin
-                    // Stage 2 completion for MUL/DSP/FMUL_S
-                    resp_valid_q <= 1'b1;
-                    case (s1_op_q)
-                        OP_MUL: begin
-                            resp_data_q <= s2_mul64[31:0];
-                            fflags_q    <= 5'd0;
-                        end
-                        OP_MULH, OP_MULHU: begin
-                            resp_data_q <= s2_mul64[63:32];
-                            fflags_q    <= 5'd0;
-                        end
-                        OP_MACQ31: begin
-                            resp_data_q <= s2_macq_res;
-                            fflags_q    <= 5'd0;
-                        end
-                        OP_QADD32, OP_QSUB32: begin
-                            resp_data_q <= s1_qres_q;
-                            fflags_q    <= 5'd0;
-                        end
-                        OP_DOT4S8: begin
-                            resp_data_q <= s2_dot4_sum;
-                            fflags_q    <= 5'd0;
-                        end
-                        OP_FMUL_S: begin
-                            resp_data_q <= s2_fmul_res;
-                            fflags_q    <= s2_fmul_flags;
-                        end
-                        default: begin
-                            resp_data_q <= 32'd0;
-                            fflags_q    <= 5'd0;
-                        end
-                    endcase
+                    // Advance MUL/DSP/FMUL_S to Stage 2A (64b partial-product sum)
+                    s2a_valid_q            <= 1'b1;
+                    s2a_op_q               <= s1_op_q;
+                    s2a_mul64_q            <= s2_mul64;
+                    s2a_acc_q              <= s1_acc_q;
+                    s2a_q31_min_edge_q     <= s1_q31_min_edge_q;
+                    s2a_qres_q             <= s1_qres_q;
+                    s2a_dot4_sum_q         <= s2_dot4_sum;
+                    s2a_fm_special_q       <= s1_fm_special_q;
+                    s2a_fm_special_res_q   <= s1_fm_special_res_q;
+                    s2a_fm_special_flags_q <= s1_fm_special_flags_q;
+                    s2a_fm_sign_q          <= s1_fm_sign_q;
+                    s2a_fm_exp_q           <= s1_fm_exp_q;
                 end
             end else if (req_valid) begin
                 if (is_div_op) begin

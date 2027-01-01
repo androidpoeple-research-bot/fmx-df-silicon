@@ -497,6 +497,21 @@ jobs:
           run_tb tb_fmx_bb_modem rtl/fmx_bb_modem.v tb/tb_fmx_bb_modem.v
           run_tb tb_fmx_opi_qspi rtl/fmx_opi_qspi_mem.v tb/tb_fmx_opi_qspi.v
 
+          echo "=== ISA v2 SSOT & Golden ISS Verification ==="
+          python3 scripts/gen_isa_ssot.py --check
+          python3 scripts/test_fmx_v2_isa_ssot.py
+
+          echo "=== Icarus: tb_fmx_soc_v2 (Unified 5-Master SoC v2) ==="
+          iverilog -g2005 -Wall -Wno-timescale -o out/tb_fmx_soc_v2.vvp \
+            rtl/v2/fmx_v2_rvc_dec.v rtl/v2/fmx_v2_alu_bchk.v rtl/v2/fmx_v2_csr_epoch.v \
+            rtl/v2/fmx_v2_dsp_fpu.v rtl/v2/fmx_v2_zcmp_fsm.v \
+            rtl/v2/fmx_nano_top.v rtl/v2/fmx_pro_top.v rtl/v2/fmx_ultra_top.v \
+            rtl/v2/fmx_soc_v2_adapters.v rtl/fmx_cap_noc.v rtl/fmx_opi_qspi_mem.v \
+            rtl/fmx_g_nano.v rtl/fmx_bb_modem.v rtl/fmx_uart_lite.v rtl/fmx_timer_lite.v \
+            rtl/fmx_soc_v2_top.v tb/tb_fmx_soc_v2.v
+          vvp out/tb_fmx_soc_v2.vvp | tee out/tb_fmx_soc_v2_iverilog.log
+          grep -q "PASS" out/tb_fmx_soc_v2_iverilog.log
+
       - name: Verify honest 28nm floorplan v2 assertions
         run: |
           python3 scripts/gen_soc_floorplan.py | tee out/floorplan_v2.log

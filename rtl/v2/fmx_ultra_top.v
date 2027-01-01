@@ -24,6 +24,7 @@ module fmx_ultra_top #(
     output wire [63:0] noc_req_wdata,
     output wire [7:0]  noc_req_wstrb,
     output wire [15:0] noc_req_epoch,
+    output wire [3:0]  noc_req_cap_id,
     output wire [1:0]  noc_req_len,    // 0: 1 beat (64b), 3: 4 beats (32B line)
     output wire [1:0]  noc_req_id,
 
@@ -70,12 +71,13 @@ module fmx_ultra_top #(
     // Major RV32 opcodes
     localparam [6:0] OPC_LOAD     = 7'b0000011;
     localparam [6:0] OPC_LOAD_FP  = 7'b0000111;
-    localparam [6:0] OPC_CUSTOM0  = 7'b0001011; // FMX.BCHK, FMX.BCHKR, FMX.BCHK_SPAN
+    localparam [6:0] OPC_CUSTOM0  = 7'b0001011; // FMX.BCHK, FMX.BCHKR, FMX.BCHK_SPAN, FMX.EPREV
     localparam [6:0] OPC_OP_IMM   = 7'b0010011;
     localparam [6:0] OPC_AUIPC    = 7'b0010111;
     localparam [6:0] OPC_STORE    = 7'b0100011;
     localparam [6:0] OPC_STORE_FP = 7'b0100111;
-    localparam [6:0] OPC_CUSTOM1  = 7'b0101011; // FMX.EPREV, FMX.MACQ31/QADD32/QSUB32/DOT4S8
+    localparam [6:0] OPC_CUSTOM1  = 7'b0101011; // FMX.MACQ31/QADD32/QSUB32/DOT4S8
+    localparam [11:0] CSR_MCAP_ID = 12'h7C2;
     localparam [6:0] OPC_OP       = 7'b0110011;
     localparam [6:0] OPC_LUI      = 7'b0110111;
     localparam [6:0] OPC_OP_FP    = 7'b1010011; // FADD.S, FSUB.S, FMUL.S
@@ -481,6 +483,11 @@ module fmx_ultra_top #(
     assign eprev_req     = ex2_s0_valid && ex2_s0_is_eprev && !ex2_s0_trap && !commit_s0_trap;
     assign eprev_next    = ex2_s0_eprev_next;
 
+    wire [31:0] csr_rdata_epoch;
+    reg  [3:0]  mcap_id_q;
+    wire        csr_wr_en_epoch = csr_wr_en && (csr_addr != CSR_MCAP_ID);
+    assign      csr_rdata       = (ex2_s0_csr_addr == CSR_MCAP_ID) ? {28'd0, mcap_id_q} : csr_rdata_epoch;
+
     fmx_v2_csr_epoch u_csr_epoch (
         .clk           (clk),
         .rst_n         (rst_n),
@@ -490,10 +497,10 @@ module fmx_ultra_top #(
         .trap_val      (csr_trap_val),
         .mret_taken    (csr_mret_taken),
         .inst_retired  (csr_inst_retired),
-        .csr_wr_en     (csr_wr_en),
+        .csr_wr_en     (csr_wr_en_epoch),
         .csr_addr      (csr_addr),
         .csr_wdata     (csr_wdata),
-        .csr_rdata     (csr_rdata),
+        .csr_rdata     (csr_rdata_epoch),
         .eprev_req     (eprev_req),
         .eprev_next    (eprev_next),
         .in_flight_mem (in_flight_mem),
@@ -906,24 +913,23 @@ module fmx_ultra_top #(
                 d0_serial  = 1'b1;
             end
             OPC_CUSTOM0: begin
-                // FMX.BCHK (f3=0), FMX.BCHKR (f3=1), FMX.BCHK_SPAN (f3=2)
-                d0_wr_gpr = 1'b1;
+                // FMX.BCHK (f3=0), FMX.BCHKR (f3=1), FMX.BCHK_SPAN (f3=2), FMX.EPREV (f3=3)
                 case (s0_f3)
-                    3'b000: d0_alu_op = ALU_BCHK;
-                    3'b001: d0_alu_op = ALU_BCHKR;
-                    3'b010: d0_alu_op = ALU_BCHK_SPAN;
+                    3'b000: begin d0_alu_op = ALU_BCHK;      d0_wr_gpr = 1'b1; end
+                    3'b001: begin d0_alu_op = ALU_BCHKR;     d0_wr_gpr = 1'b1; end
+                    3'b010: begin d0_alu_op = ALU_BCHK_SPAN; d0_wr_gpr = 1'b1; end
+                    3'b011: begin d0_is_eprev = 1'b1;        d0_serial = 1'b1; end
                     default: d0_illegal = 1'b1;
                 endcase
             end
             OPC_CUSTOM1: begin
-                // FMX.EPREV (f3=0), DSP: MACQ31(1), QADD32(2), QSUB32(3), DOT4S8(4)
+                // DSP: MACQ31(0), QADD32(1), QSUB32(2), DOT4S8(3)
                 d0_serial = 1'b1;
                 case (s0_f3)
-                    3'b000: d0_is_eprev = 1'b1;
-                    3'b001: begin d0_is_dsp_fpu = 1'b1; d0_dsp_sel = 4'd7;  d0_wr_gpr = 1'b1; end
-                    3'b010: begin d0_is_dsp_fpu = 1'b1; d0_dsp_sel = 4'd8;  d0_wr_gpr = 1'b1; end
-                    3'b011: begin d0_is_dsp_fpu = 1'b1; d0_dsp_sel = 4'd9;  d0_wr_gpr = 1'b1; end
-                    3'b100: begin d0_is_dsp_fpu = 1'b1; d0_dsp_sel = 4'd10; d0_wr_gpr = 1'b1; end
+                    3'b000: begin d0_is_dsp_fpu = 1'b1; d0_dsp_sel = 4'd7;  d0_wr_gpr = 1'b1; end
+                    3'b001: begin d0_is_dsp_fpu = 1'b1; d0_dsp_sel = 4'd8;  d0_wr_gpr = 1'b1; end
+                    3'b010: begin d0_is_dsp_fpu = 1'b1; d0_dsp_sel = 4'd9;  d0_wr_gpr = 1'b1; end
+                    3'b011: begin d0_is_dsp_fpu = 1'b1; d0_dsp_sel = 4'd10; d0_wr_gpr = 1'b1; end
                     default: d0_illegal = 1'b1;
                 endcase
             end
@@ -1219,6 +1225,7 @@ module fmx_ultra_top #(
     assign noc_req_wdata  = noc_req_wdata_r;
     assign noc_req_wstrb  = noc_req_wstrb_r;
     assign noc_req_epoch  = noc_req_epoch_r;
+    assign noc_req_cap_id = mcap_id_q;
     assign noc_req_len    = noc_req_len_r;
     assign noc_req_id     = noc_req_id_r;
     assign noc_resp_ready = 1'b1;
@@ -1277,6 +1284,7 @@ module fmx_ultra_top #(
             dual_issue_cnt    <= 32'd0;
             mshr_coalesce_cnt <= 32'd0;
             bpred_mispred_cnt <= 32'd0;
+            mcap_id_q         <= 4'd0;
 
             for (i = 0; i < 32; i = i + 1) begin
                 gpr[i] <= 32'd0;
@@ -1362,6 +1370,8 @@ module fmx_ultra_top #(
                         gpr[wb_s0_rd] <= wb_s0_data;
                     if (wb_s0_wr_fpr)
                         fpr[wb_s0_rd] <= wb_s0_data;
+                    if (wb_s0_is_csr && (wb_s0_csr_addr == CSR_MCAP_ID))
+                        mcap_id_q <= wb_s0_csr_wdata[3:0];
                 end
                 if (commit_s1_ok && wb_s1_wr_gpr && (wb_s1_rd != 5'd0)) begin
                     gpr[wb_s1_rd] <= wb_s1_data;

@@ -63,6 +63,7 @@ module tb_fmx_pro_v2;
     wire [63:0] noc_req_wdata;
     wire [7:0]  noc_req_be;
     wire [15:0] noc_req_epoch;
+    wire [3:0]  noc_req_cap_id;
     reg         noc_req_ready;
     reg         noc_resp_valid;
     reg  [63:0] noc_resp_rdata;
@@ -140,6 +141,7 @@ module tb_fmx_pro_v2;
         .noc_req_wdata    (noc_req_wdata),
         .noc_req_be       (noc_req_be),
         .noc_req_epoch    (noc_req_epoch),
+        .noc_req_cap_id   (noc_req_cap_id),
         .noc_req_ready    (noc_req_ready),
         .noc_resp_valid   (noc_resp_valid),
         .noc_resp_rdata   (noc_resp_rdata),

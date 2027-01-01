@@ -30,6 +30,7 @@ module tb_fmx_nano_v2;
     wire [31:0] dmem_req_wdata;
     wire [3:0]  dmem_req_wmask;
     wire [15:0] dmem_req_epoch;
+    wire [3:0]  dmem_req_cap_id;
     reg         dmem_req_ready;
     wire [31:0] dmem_rdata;
     wire        dmem_rvalid;
@@ -93,6 +94,7 @@ module tb_fmx_nano_v2;
         .dmem_req_wdata    (dmem_req_wdata),
         .dmem_req_wmask    (dmem_req_wmask),
         .dmem_req_epoch    (dmem_req_epoch),
+        .dmem_req_cap_id   (dmem_req_cap_id),
         .dmem_req_ready    (dmem_req_ready),
         .dmem_rdata        (dmem_rdata),
         .dmem_rvalid       (dmem_rvalid),

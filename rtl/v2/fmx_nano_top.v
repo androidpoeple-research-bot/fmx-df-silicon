@@ -29,6 +29,7 @@ module fmx_nano_top #(
     output wire [31:0] dmem_req_wdata,
     output wire [3:0]  dmem_req_wmask,
     output wire [15:0] dmem_req_epoch,
+    output wire [3:0]  dmem_req_cap_id,
     input  wire        dmem_req_ready,
     input  wire [31:0] dmem_rdata,
     input  wire        dmem_rvalid,
@@ -77,8 +78,12 @@ module fmx_nano_top #(
     localparam [4:0] ALU_SRA       = 5'd7;
     localparam [4:0] ALU_OR        = 5'd8;
     localparam [4:0] ALU_AND       = 5'd9;
-    localparam [4:0] ALU_FMX_BCHK  = 5'd24;
-    localparam [4:0] ALU_FMX_BCHKR = 5'd25;
+    localparam [4:0] ALU_FMX_BCHK      = 5'd24;
+    localparam [4:0] ALU_FMX_BCHKR     = 5'd25;
+    localparam [4:0] ALU_FMX_BCHK_SPAN = 5'd26;
+
+    // Local CSR for atomic capability ID binding (shadows 12'h7C2)
+    localparam [11:0] CSR_MCAP_ID      = 12'h7C2;
 
     // Trap causes
     localparam [31:0] CAUSE_INST_ACCESS = 32'h0000_0001;
@@ -194,6 +199,11 @@ module fmx_nano_top #(
     wire [31:0] mepc_out;
     wire        mie_out;
 
+    wire [31:0] csr_rdata_epoch;
+    reg  [3:0]  mcap_id_q;
+    wire        csr_wr_en_epoch = csr_wr_en_commit && (csr_addr_mux != CSR_MCAP_ID);
+    assign      csr_rdata       = (csr_addr_mux == CSR_MCAP_ID) ? {28'd0, mcap_id_q} : csr_rdata_epoch;
+
     fmx_v2_csr_epoch u_csr_epoch (
         .clk           (clk),
         .rst_n         (rst_n),
@@ -203,10 +213,10 @@ module fmx_nano_top #(
         .trap_val      (csr_trap_val),
         .mret_taken    (csr_mret_taken),
         .inst_retired  (csr_inst_retired),
-        .csr_wr_en     (csr_wr_en_commit),
+        .csr_wr_en     (csr_wr_en_epoch),
         .csr_addr      (csr_addr_mux),
         .csr_wdata     (csr_wdata_commit),
-        .csr_rdata     (csr_rdata),
+        .csr_rdata     (csr_rdata_epoch),
         .eprev_req     (eprev_req_commit),
         .eprev_next    (wb_eprev_next),
         .in_flight_mem (in_flight_mem_sig),
@@ -223,12 +233,13 @@ module fmx_nano_top #(
     // -------------------------------------------------------------------------
     wire wb_is_mem = wb_is_load || wb_is_store;
 
-    assign dmem_req_valid = wb_valid && wb_is_mem && !wb_dmem_sent && !wb_trap_req;
-    assign dmem_req_we    = wb_is_store;
-    assign dmem_req_addr  = {wb_mem_addr[31:2], 2'b00};
-    assign dmem_req_wdata = wb_mem_wdata;
-    assign dmem_req_wmask = wb_mem_wmask;
-    assign dmem_req_epoch = active_epoch; // Atomic epoch driven on EVERY LSU access
+    assign dmem_req_valid  = wb_valid && wb_is_mem && !wb_dmem_sent && !wb_trap_req;
+    assign dmem_req_we     = wb_is_store;
+    assign dmem_req_addr   = {wb_mem_addr[31:2], 2'b00};
+    assign dmem_req_wdata  = wb_mem_wdata;
+    assign dmem_req_wmask  = wb_mem_wmask;
+    assign dmem_req_epoch  = active_epoch; // Atomic epoch driven on EVERY LSU access
+    assign dmem_req_cap_id = mcap_id_q;    // Atomic cap_id driven on EVERY LSU access
 
     wire wb_mem_wait = wb_valid && wb_is_mem && !(wb_dmem_sent && dmem_rvalid) && !(dmem_req_valid && dmem_req_ready && dmem_rvalid);
     wire wb_mem_err  = wb_valid && wb_is_mem && (wb_dmem_sent || (dmem_req_valid && dmem_req_ready)) && dmem_rvalid && dmem_err;
@@ -346,21 +357,27 @@ module fmx_nano_top #(
                 OPC_CUSTOM0: begin
                     ex_alu_a = op_rs1;
                     ex_alu_b = op_rs2;
-                    if (dec_f3 == F3_FMX_BCHKR)
-                        ex_alu_op = ALU_FMX_BCHKR;
-                    else
-                        ex_alu_op = ALU_FMX_BCHK;
+                    case (dec_f3)
+                        F3_FMX_BCHK:      ex_alu_op = ALU_FMX_BCHK;
+                        F3_FMX_BCHKR:     ex_alu_op = ALU_FMX_BCHKR;
+                        F3_FMX_BCHK_SPAN: ex_alu_op = ALU_FMX_BCHK_SPAN;
+                        default:          ex_alu_op = ALU_FMX_BCHK;
+                    endcase
                 end
                 default: ;
             endcase
         end
     end
 
+    wire [31:0] rf_rd     = (dec_rd == 5'd0) ? 32'd0 : rf[dec_rd];
+    wire        fwd_rd_wb = wb_valid && !wb_stall && !csr_trap_taken && wb_rf_we && (wb_rd != 5'd0) && (wb_rd == dec_rd);
+    wire [31:0] op_rd     = fwd_rd_wb ? wb_result : rf_rd;
+
     fmx_v2_alu_bchk u_alu_bchk (
         .alu_op     (ex_alu_op),
         .op_a       (ex_alu_a),
         .op_b       (ex_alu_b),
-        .op_c       (32'd0),
+        .op_c       (op_rd),
         .alu_res    (ex_alu_res),
         .bchk_fault (ex_bchk_fault)
     );
@@ -623,6 +640,16 @@ module fmx_nano_top #(
                                     ex_wb_val = ex_alu_res;
                                 end
                             end
+                            F3_FMX_BCHK_SPAN: begin
+                                if (ex_bchk_fault) begin
+                                    ex_trap_req   = 1'b1;
+                                    ex_trap_cause = CAUSE_FMX_BOUNDS;
+                                    ex_trap_val   = op_rs1;
+                                end else begin
+                                    ex_rf_we  = 1'b0;
+                                    ex_wb_val = 32'd0;
+                                end
+                            end
                             F3_FMX_EPREV: begin
                                 ex_is_eprev   = 1'b1;
                                 ex_eprev_next = op_rs1[15:0];
@@ -698,12 +725,18 @@ module fmx_nano_top #(
 
             retired_cnt_q <= 32'd0;
             cycle_cnt_q   <= 32'd0;
+            mcap_id_q     <= 4'd0;
 
             for (i = 0; i < 32; i = i + 1) begin
                 rf[i] <= 32'd0;
             end
         end else begin
             cycle_cnt_q <= cycle_cnt_q + 32'd1;
+
+            // Local mcap_id CSR write (trap_taken strictly beats csr_wr_en_commit)
+            if (csr_wr_en_commit && (csr_addr_mux == CSR_MCAP_ID)) begin
+                mcap_id_q <= wb_csr_wdata[3:0];
+            end
 
             // RF writeback (x0 hardwired to 0)
             if (wb_rf_commit) begin

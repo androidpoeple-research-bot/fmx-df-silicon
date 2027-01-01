@@ -43,6 +43,7 @@ module fmx_pro_top #(
     output wire [63:0] noc_req_wdata,
     output wire [7:0]  noc_req_be,
     output wire [15:0] noc_req_epoch,
+    output wire [3:0]  noc_req_cap_id,
     input  wire        noc_req_ready,
     input  wire        noc_resp_valid,
     input  wire [63:0] noc_resp_rdata,
@@ -118,6 +119,7 @@ module fmx_pro_top #(
 
     // Local CSR addresses
     localparam [11:0] CSR_FFLAGS    = 12'h001;
+    localparam [11:0] CSR_MCAP_ID   = 12'h7C2;
     localparam [11:0] CSR_LP0_START = 12'h7C4;
     localparam [11:0] CSR_LP0_END   = 12'h7C5;
     localparam [11:0] CSR_LP0_CNT   = 12'h7C6;
@@ -134,6 +136,7 @@ module fmx_pro_top #(
     reg [31:0] fpr [0:31];
     reg [63:0] dsp_acc;
     reg [4:0]  fflags_csr;
+    reg [3:0]  mcap_id_q;
 
     // 2-entry Hardware Zero-Overhead Loop (HWLP) CSRs
     reg [31:0] lp0_start;
@@ -522,6 +525,7 @@ module fmx_pro_top #(
         csr_rdata_mux = csr_rdata_core;
         case (ex_csr_addr)
             CSR_FFLAGS:    begin csr_is_local = 1'b1; csr_rdata_mux = {27'd0, fflags_csr}; end
+            CSR_MCAP_ID:   begin csr_is_local = 1'b1; csr_rdata_mux = {28'd0, mcap_id_q}; end
             CSR_LP0_START: begin csr_is_local = 1'b1; csr_rdata_mux = lp0_start; end
             CSR_LP0_END:   begin csr_is_local = 1'b1; csr_rdata_mux = lp0_end; end
             CSR_LP0_CNT:   begin csr_is_local = 1'b1; csr_rdata_mux = lp0_cnt; end
@@ -597,6 +601,7 @@ module fmx_pro_top #(
 
     // Gate CSR write to fmx_v2_csr_epoch strictly below trap_taken
     wire exmem_csr_is_local = (exmem_csr_addr == CSR_FFLAGS)    ||
+                              (exmem_csr_addr == CSR_MCAP_ID)   ||
                               (exmem_csr_addr == CSR_LP0_START) ||
                               (exmem_csr_addr == CSR_LP0_END)   ||
                               (exmem_csr_addr == CSR_LP0_CNT)   ||
@@ -663,7 +668,8 @@ module fmx_pro_top #(
     assign noc_req_be    = noc_pending ? noc_pending_be :
                            (zcmp_active ? (zcmp_uop_mem_addr[2] ? 8'hF0 : 8'h0F) :
                                           (exmem_res[2] ? {exmem_be, 4'b0000} : {4'b0000, exmem_be}));
-    assign noc_req_epoch = active_epoch;
+    assign noc_req_epoch  = active_epoch;
+    assign noc_req_cap_id = mcap_id_q;
 
     // =========================================================================
     // Next PC & HWLP Logic
@@ -963,6 +969,7 @@ module fmx_pro_top #(
             pc_reg            <= RESET_VEC;
             dsp_acc           <= 64'd0;
             fflags_csr        <= 5'd0;
+            mcap_id_q         <= 4'd0;
             lp0_start         <= 32'd0;
             lp0_end           <= 32'd0;
             lp0_cnt           <= 32'd0;
@@ -1111,6 +1118,7 @@ module fmx_pro_top #(
                 if (exmem_csr_wr) begin
                     case (exmem_csr_addr)
                         CSR_FFLAGS:    fflags_csr      <= exmem_csr_wdata[4:0];
+                        CSR_MCAP_ID:   mcap_id_q       <= exmem_csr_wdata[3:0];
                         CSR_DSP_ACCL:  dsp_acc[31:0]   <= exmem_csr_wdata;
                         CSR_DSP_ACCH:  dsp_acc[63:32]  <= exmem_csr_wdata;
                         default: ;

@@ -17,6 +17,7 @@ module tb_fmx_ultra_v2;
     wire [63:0] noc_req_wdata;
     wire [7:0]  noc_req_wstrb;
     wire [15:0] noc_req_epoch;
+    wire [3:0]  noc_req_cap_id;
     wire [1:0]  noc_req_len;
     wire [1:0]  noc_req_id;
 
@@ -55,6 +56,7 @@ module tb_fmx_ultra_v2;
         .noc_req_wdata     (noc_req_wdata),
         .noc_req_wstrb     (noc_req_wstrb),
         .noc_req_epoch     (noc_req_epoch),
+        .noc_req_cap_id    (noc_req_cap_id),
         .noc_req_len       (noc_req_len),
         .noc_req_id        (noc_req_id),
         .noc_resp_valid    (noc_resp_valid),
@@ -209,7 +211,7 @@ module tb_fmx_ultra_v2;
     function [31:0] enc_eprev;
         input [4:0] rs1;
         begin
-            enc_eprev = {12'd0, rs1, 3'b000, 5'd0, 7'b0101011};
+            enc_eprev = {12'd0, rs1, 3'b011, 5'd0, 7'b0001011};
         end
     endfunction
 
@@ -218,7 +220,7 @@ module tb_fmx_ultra_v2;
         input [4:0] rs1;
         input [4:0] rs2;
         begin
-            enc_dot4s8 = {7'b0000000, rs2, rs1, 3'b100, rd, 7'b0101011};
+            enc_dot4s8 = {7'b0000000, rs2, rs1, 3'b011, rd, 7'b0101011};
         end
     endfunction
 
