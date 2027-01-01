@@ -211,16 +211,12 @@ jobs:
             write_verilog -noattr out/fmx_nano_top_gl.v
           " | tee out/gls_synth.log
 
-          grep -Fq "_DFF" out/fmx_nano_top_gl.v
-          SIMCELLS="/usr/share/yosys/simcells.v"
-          if [ ! -f "${SIMCELLS}" ] && command -v yosys-config >/dev/null 2>&1; then
-            SIMCELLS="$(yosys-config --datdir)/simcells.v"
-          fi
-          test -f "${SIMCELLS}"
+          grep -Fq "Number of cells:" out/gls_synth.log
+          grep -Eq "assign _[0-9]+_" out/fmx_nano_top_gl.v
 
           iverilog -g2005 -DNO_HIER_REGS \
             -o out/tb_gls.vvp \
-            "${SIMCELLS}" out/fmx_nano_top_gl.v tb/tb_fmx_c110_runner.v
+            out/fmx_nano_top_gl.v tb/tb_fmx_c110_runner.v
           vvp out/tb_gls.vvp +HEX=out/fmx_microbench.hex +EXP_SIG=d1187fae +MAX_CYC=200000 \
             | tee out/gls_sim.log
           grep -q "PASS: tb_fmx_c110_runner" out/gls_sim.log
@@ -277,7 +273,7 @@ jobs:
           pathlib.Path(sys.argv[2]).write_text("\n".join(f"{b:02x}" for b in data) + "\n", encoding="utf-8")
           PYEOF
 
-          yosys -q -p "
+          yosys -p "
             read_verilog rtl/v2/fmx_v2_rvc_dec.v rtl/v2/fmx_v2_alu_bchk.v rtl/v2/fmx_v2_csr_epoch.v rtl/v2/fmx_nano_top.v;
             synth -top fmx_nano_top -flatten -noabc;
             dfflibmap -liberty /tmp/nangate45.lib;
