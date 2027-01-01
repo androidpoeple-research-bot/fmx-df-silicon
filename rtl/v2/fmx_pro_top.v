@@ -906,6 +906,7 @@ module fmx_pro_top #(
                         3'b000: begin // FMX.BCHK
                             dec_alu_op  = ALU_BCHK;
                             dec_is_bchk = 1'b1;
+                            dec_wb_en   = 1'b1;
                         end
                         3'b001: begin // FMX.BCHKR
                             dec_alu_op   = ALU_BCHKR;

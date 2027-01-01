@@ -173,7 +173,7 @@ jobs:
           retention-days: 14
 
   gate-level-sim:
-    name: Nangate45 Gate-Level Netlist Simulation (GLS)
+    name: Post-Synthesis CMOS Gate-Level Simulation (GLS)
     if: ${{ inputs.suite == 'all' || inputs.suite == 'gate-level-sim' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -181,18 +181,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install Yosys, Icarus Verilog, RISC-V GCC and curl
+      - name: Install Yosys, Icarus Verilog and RISC-V GCC
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq yosys iverilog gcc-riscv64-unknown-elf curl
+          sudo apt-get install -y -qq yosys iverilog gcc-riscv64-unknown-elf
 
-      - name: Synthesize FMX-C110 to Nangate45 gate-level netlist and run GLS
+      - name: Synthesize FMX-C110 to flattened CMOS2 gate-level netlist and run GLS
         run: |
           set -euo pipefail
           mkdir -p out
-          BASE_URL="https://raw.githubusercontent.com/The-OpenROAD-Project/OpenROAD-flow-scripts/master/flow/platforms/nangate45"
-          curl -fsSL --retry 3 "${BASE_URL}/lib/NangateOpenCellLibrary_typical.lib" -o /tmp/nangate45.lib
-          curl -fsSL --retry 3 "${BASE_URL}/verilog/NangateOpenCellLibrary.v" -o /tmp/NangateOpenCellLibrary.v
 
           riscv64-unknown-elf-gcc \
             -march=rv32ic -mabi=ilp32 -O2 -ffreestanding -nostdlib -nostartfiles \
@@ -207,17 +204,21 @@ jobs:
 
           yosys -p "
             read_verilog rtl/v2/fmx_v2_rvc_dec.v rtl/v2/fmx_v2_alu_bchk.v rtl/v2/fmx_v2_csr_epoch.v rtl/v2/fmx_nano_top.v;
-            synth -top fmx_nano_top -flatten -noabc;
-            dfflibmap -liberty /tmp/nangate45.lib;
-            abc -liberty /tmp/nangate45.lib;
+            synth -top fmx_nano_top -flatten;
+            abc -g cmos2;
             opt_clean -purge;
-            stat -liberty /tmp/nangate45.lib;
+            stat;
             write_verilog -noattr out/fmx_nano_top_gl.v
           " | tee out/gls_synth.log
 
-          iverilog -g2005 -gno-specify -DNO_HIER_REGS -DFUNCTIONAL \
+          grep -q '\$_NAND_' out/fmx_nano_top_gl.v
+          YOSYS_DATDIR="$(yosys-config --datdir)"
+          SIMCELLS="${YOSYS_DATDIR}/simcells.v"
+          test -f "${SIMCELLS}"
+
+          iverilog -g2005 -DNO_HIER_REGS \
             -o out/tb_gls.vvp \
-            /tmp/NangateOpenCellLibrary.v out/fmx_nano_top_gl.v tb/tb_fmx_c110_runner.v
+            "${SIMCELLS}" out/fmx_nano_top_gl.v tb/tb_fmx_c110_runner.v
           vvp out/tb_gls.vvp +HEX=out/fmx_microbench.hex +EXP_SIG=d1187fae +MAX_CYC=200000 \
             | tee out/gls_sim.log
           grep -q "PASS: tb_fmx_c110_runner" out/gls_sim.log
@@ -225,9 +226,9 @@ jobs:
       - name: Write GLS summary
         run: |
           {
-            echo "### Nangate45 Gate-Level Netlist Simulation (FMX-C110)"
+            echo "### Post-Synthesis CMOS2 Gate-Level Simulation (FMX-C110)"
             echo '```text'
-            grep -E "Number of cells:|Chip area for module" out/gls_synth.log | tail -n 6 || true
+            grep -E "Number of cells:|\$_NAND_|\$_NOR_|\$_NOT_|\$_DFF" out/gls_synth.log | tail -n 12 || true
             cat out/gls_sim.log
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
