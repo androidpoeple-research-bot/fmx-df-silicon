@@ -142,6 +142,14 @@ module fmx_ultra_top #(
     reg        btb_is_call[0:BTB_ENTRIES-1];
 
     reg [1:0]  pht [0:PHT_ENTRIES-1];
+    reg        bp_upd_valid_q;
+    reg [6:0]  bp_upd_btb_idx_q;
+    reg [23:0] bp_upd_btb_tag_q;
+    reg [31:0] bp_upd_target_q;
+    reg        bp_upd_is_call_q;
+    reg        bp_upd_is_ret_q;
+    reg [8:0]  bp_upd_pht_idx_q;
+    reg        bp_upd_taken_q;
     reg [8:0]  ghr;
 
     reg [31:0] ras_stack [0:RAS_DEPTH-1];
@@ -1243,6 +1251,14 @@ module fmx_ultra_top #(
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             pc_q              <= RESET_VECTOR;
+            bp_upd_valid_q    <= 1'b0;
+            bp_upd_btb_idx_q  <= 7'd0;
+            bp_upd_btb_tag_q  <= 24'd0;
+            bp_upd_target_q   <= 32'd0;
+            bp_upd_is_call_q  <= 1'b0;
+            bp_upd_is_ret_q   <= 1'b0;
+            bp_upd_pht_idx_q  <= 9'd0;
+            bp_upd_taken_q    <= 1'b0;
             if2_valid         <= 1'b0;
             if2_pc            <= RESET_VECTOR;
             if2_line64        <= 64'd0;
@@ -1529,21 +1545,33 @@ module fmx_ultra_top #(
                 ex2_s1_trap_cause <= CAUSE_BOUNDS;
             end
 
-            // Branch predictor update in EX1
-            if (br_is_ctrl && !trap_flush) begin
-                btb_valid[btb_upd_idx]   <= 1'b1;
-                btb_tag[btb_upd_idx]     <= btb_upd_tag;
-                btb_target[btb_upd_idx]  <= br_actual_target;
-                btb_is_call[btb_upd_idx] <= ex1_s0_is_jal && (ex1_s0_rd == 5'd1);
-                btb_is_ret[btb_upd_idx]  <= ex1_s0_is_jalr && (ex1_s0_rs1 == 5'd1) && (ex1_s0_rd == 5'd0);
+            // Deferred 1-cycle BTB/PHT array writeback (breaks EX1->PHT critical path)
+            if (bp_upd_valid_q) begin
+                btb_valid[bp_upd_btb_idx_q]   <= 1'b1;
+                btb_tag[bp_upd_btb_idx_q]     <= bp_upd_btb_tag_q;
+                btb_target[bp_upd_btb_idx_q]  <= bp_upd_target_q;
+                btb_is_call[bp_upd_btb_idx_q] <= bp_upd_is_call_q;
+                btb_is_ret[bp_upd_btb_idx_q]  <= bp_upd_is_ret_q;
 
-                if (br_actual_taken) begin
-                    if (pht[pht_upd_idx] != 2'b11)
-                        pht[pht_upd_idx] <= pht[pht_upd_idx] + 2'd1;
+                if (bp_upd_taken_q) begin
+                    if (pht[bp_upd_pht_idx_q] != 2'b11)
+                        pht[bp_upd_pht_idx_q] <= pht[bp_upd_pht_idx_q] + 2'd1;
                 end else begin
-                    if (pht[pht_upd_idx] != 2'b00)
-                        pht[pht_upd_idx] <= pht[pht_upd_idx] - 2'd1;
+                    if (pht[bp_upd_pht_idx_q] != 2'b00)
+                        pht[bp_upd_pht_idx_q] <= pht[bp_upd_pht_idx_q] - 2'd1;
                 end
+            end
+
+            // Latch branch predictor update payload in EX1
+            bp_upd_valid_q <= br_is_ctrl && !trap_flush;
+            if (br_is_ctrl && !trap_flush) begin
+                bp_upd_btb_idx_q <= btb_upd_idx;
+                bp_upd_btb_tag_q <= btb_upd_tag;
+                bp_upd_target_q  <= br_actual_target;
+                bp_upd_is_call_q <= ex1_s0_is_jal && (ex1_s0_rd == 5'd1);
+                bp_upd_is_ret_q  <= ex1_s0_is_jalr && (ex1_s0_rs1 == 5'd1) && (ex1_s0_rd == 5'd0);
+                bp_upd_pht_idx_q <= pht_upd_idx;
+                bp_upd_taken_q   <= br_actual_taken;
                 ghr <= {ghr[7:0], br_actual_taken};
 
                 if (ex1_s0_is_jal && (ex1_s0_rd == 5'd1)) begin

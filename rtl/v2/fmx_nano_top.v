@@ -111,6 +111,8 @@ module fmx_nano_top #(
     reg        id_valid;
     reg [31:0] id_pc;
     reg [31:0] id_raw_inst;
+    reg [31:0] id_dec_inst;
+    reg        id_rvc_bad;
     reg        id_is_16b;
     reg        id_fetch_err;
 
@@ -144,23 +146,25 @@ module fmx_nano_top #(
     reg [31:0] cycle_cnt_q;
 
     // -------------------------------------------------------------------------
-    // Shared Leaf 1: fmx_v2_rvc_dec (16-bit RVC expander, Zcmp disabled)
+    // Shared Leaf 1: fmx_v2_rvc_dec (hoisted to IF->ID to shorten ID/EX critical path)
     // -------------------------------------------------------------------------
-    wire [15:0] dec_c_inst = id_raw_inst[15:0];
+    wire [15:0] if_c_inst = imem_rdata[15:0];
     wire        rvc_is_32b;
     wire        rvc_is_zcmp;
     wire        rvc_illegal_c;
     wire [31:0] rvc_exp_inst;
 
     fmx_v2_rvc_dec u_rvc_dec (
-        .c_inst    (dec_c_inst),
+        .c_inst    (if_c_inst),
         .is_32b    (rvc_is_32b),
         .is_zcmp   (rvc_is_zcmp),
         .illegal_c (rvc_illegal_c),
         .exp_inst  (rvc_exp_inst)
     );
 
-    wire [31:0] dec_inst = rvc_is_32b ? id_raw_inst : rvc_exp_inst;
+    wire [31:0] if_dec_inst = rvc_is_32b ? imem_rdata : rvc_exp_inst;
+    wire        if_rvc_bad  = !rvc_is_32b && (rvc_is_zcmp || rvc_illegal_c);
+    wire [31:0] dec_inst    = id_dec_inst;
 
     wire [6:0]  dec_opcode = dec_inst[6:0];
     wire [4:0]  dec_rd     = dec_inst[11:7];
@@ -442,7 +446,7 @@ module fmx_nano_top #(
                 ex_trap_req   = 1'b1;
                 ex_trap_cause = CAUSE_INST_ACCESS;
                 ex_trap_val   = id_pc;
-            end else if (!rvc_is_32b && (rvc_is_zcmp || rvc_illegal_c)) begin
+            end else if (id_rvc_bad) begin
                 // Zcmp is disabled on FMX-Nano v2; trap illegal instruction
                 ex_trap_req   = 1'b1;
                 ex_trap_cause = CAUSE_ILLEGAL;
@@ -696,6 +700,8 @@ module fmx_nano_top #(
             id_valid      <= 1'b0;
             id_pc         <= 32'd0;
             id_raw_inst   <= 32'h0000_0013;
+            id_dec_inst   <= 32'h0000_0013;
+            id_rvc_bad    <= 1'b0;
             id_is_16b     <= 1'b0;
             id_fetch_err  <= 1'b0;
 
@@ -804,6 +810,8 @@ module fmx_nano_top #(
                         id_valid     <= 1'b1;
                         id_pc        <= if_pc;
                         id_raw_inst  <= if_is_16b ? {16'd0, imem_rdata[15:0]} : imem_rdata;
+                        id_dec_inst  <= if_dec_inst;
+                        id_rvc_bad   <= if_rvc_bad;
                         id_is_16b    <= if_is_16b;
                         id_fetch_err <= imem_err;
                         if_pc        <= if_pc + (if_is_16b ? 32'd2 : 32'd4);

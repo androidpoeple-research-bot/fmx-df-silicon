@@ -1193,27 +1193,33 @@ module fmx_pro_top #(
                 if (idex_illegal) begin
                     exmem_trap       <= 1'b1;
                     exmem_trap_cause <= CAUSE_ILLEGAL;
-                    exmem_trap_val   <= idex_inst;
                     exmem_wb_en      <= 1'b0;
                     exmem_mem_en     <= 1'b0;
                 end else if (idex_is_ecall) begin
                     exmem_trap       <= 1'b1;
                     exmem_trap_cause <= CAUSE_ECALL;
-                    exmem_trap_val   <= 32'd0;
                 end else if (idex_is_ebreak) begin
                     exmem_trap       <= 1'b1;
                     exmem_trap_cause <= CAUSE_EBREAK;
-                    exmem_trap_val   <= idex_pc;
                 end else if (idex_is_bchk && alu_bchk_fault) begin
                     exmem_trap       <= 1'b1;
                     exmem_trap_cause <= CAUSE_BOUNDS;
-                    exmem_trap_val   <= fwd_rs1;
                     exmem_wb_en      <= 1'b0;
                 end else begin
                     exmem_trap       <= 1'b0;
                     exmem_trap_cause <= 32'd0;
-                    exmem_trap_val   <= 32'd0;
                 end
+
+                // Pre-select trap_val without waiting for late alu_bchk_fault
+                // (exmem_trap_val is only consumed when exmem_trap == 1'b1)
+                if (idex_illegal)
+                    exmem_trap_val <= idex_inst;
+                else if (idex_is_ebreak)
+                    exmem_trap_val <= idex_pc;
+                else if (idex_is_bchk)
+                    exmem_trap_val <= fwd_rs1;
+                else
+                    exmem_trap_val <= 32'd0;
 
                 if (idex_is_jal || idex_is_jalr)
                     exmem_res <= idex_pc + (idex_is_16b ? 32'd2 : 32'd4);
