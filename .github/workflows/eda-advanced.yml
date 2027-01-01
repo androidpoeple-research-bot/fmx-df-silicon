@@ -211,9 +211,11 @@ jobs:
             write_verilog -noattr out/fmx_nano_top_gl.v
           " | tee out/gls_synth.log
 
-          grep -Fq "_NAND_" out/fmx_nano_top_gl.v
-          YOSYS_DATDIR="$(yosys-config --datdir)"
-          SIMCELLS="${YOSYS_DATDIR}/simcells.v"
+          grep -Fq "_DFF" out/fmx_nano_top_gl.v
+          SIMCELLS="/usr/share/yosys/simcells.v"
+          if [ ! -f "${SIMCELLS}" ] && command -v yosys-config >/dev/null 2>&1; then
+            SIMCELLS="$(yosys-config --datdir)/simcells.v"
+          fi
           test -f "${SIMCELLS}"
 
           iverilog -g2005 -DNO_HIER_REGS \
