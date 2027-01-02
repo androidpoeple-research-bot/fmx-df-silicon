@@ -193,6 +193,7 @@ module fmx_ultra_top #(
     // Pipeline Registers: IF1 -> IF2 -> ID/ISSUE -> EX1 -> EX2/MEM -> WB
     // -------------------------------------------------------------------------
     reg [31:0] pc_q;
+    reg        if1_in_straddle;
 
     // IF1 -> IF2 registered fetch line + 4x is_32b predecode bits
     reg        if2_valid;
@@ -283,6 +284,7 @@ module fmx_ultra_top #(
     reg        ex2_s0_wr_fpr;
     reg        ex2_s0_is_load;
     reg        ex2_s0_is_store;
+    reg [2:0]  ex2_s0_mem_f3;
     reg        ex2_s0_is_csr;
     reg [11:0] ex2_s0_csr_addr;
     reg [31:0] ex2_s0_csr_wdata;
@@ -303,6 +305,7 @@ module fmx_ultra_top #(
     reg        ex2_s1_wr_gpr;
     reg        ex2_s1_is_load;
     reg        ex2_s1_is_store;
+    reg [2:0]  ex2_s1_mem_f3;
     reg        ex2_s1_trap;
     reg [31:0] ex2_s1_trap_cause;
 
@@ -596,6 +599,35 @@ module fmx_ultra_top #(
     assign if1_predec_is32b[2] = (if1_line64[33:32] == 2'b11);
     assign if1_predec_is32b[3] = (if1_line64[49:48] == 2'b11);
 
+    // Exact byte advance for IF1 -> next fetch PC (never skips 16-bit RVC parcels)
+    reg [31:0] if1_step_bytes;
+    always @(*) begin
+        if1_step_bytes = 32'd8;
+        case (pc_q[2:1])
+            2'b00: begin
+                if (if1_predec_is32b[0])
+                    if1_step_bytes = if1_predec_is32b[2] ? 32'd8 : 32'd6;
+                else
+                    if1_step_bytes = if1_predec_is32b[1] ? 32'd6 : 32'd4;
+            end
+            2'b01: begin
+                if (if1_predec_is32b[1])
+                    if1_step_bytes = if1_predec_is32b[3] ? 32'd4 : 32'd6;
+                else
+                    if1_step_bytes = if1_predec_is32b[2] ? 32'd6 : 32'd4;
+            end
+            2'b10: begin
+                if (if1_predec_is32b[2])
+                    if1_step_bytes = 32'd4;
+                else
+                    if1_step_bytes = if1_predec_is32b[3] ? 32'd2 : 32'd4;
+            end
+            2'b11: begin
+                if1_step_bytes = 32'd2;
+            end
+        endcase
+    end
+
     // Branch Predictor READ in IF1: 128-entry BTB + 512-entry GShare PHT + RAS
     wire [6:0]  btb_rd_idx;
     wire [23:0] btb_rd_tag;
@@ -694,11 +726,6 @@ module fmx_ultra_top #(
                                 al_s1_valid = 1'b1;
                                 al_s1_inst  = if2_line64[47:16];
                                 al_s1_is32b = 1'b1;
-                                if (if2_is32b[3]) begin
-                                    al_next_straddle_valid = 1'b1;
-                                    al_next_straddle_half  = if2_line64[63:48];
-                                    al_next_straddle_pc    = if2_pc + 32'd6;
-                                end
                             end else begin
                                 al_s1_valid = 1'b1;
                                 al_s1_inst  = {16'd0, if2_line64[31:16]};
@@ -712,11 +739,7 @@ module fmx_ultra_top #(
                         if (if2_is32b[1]) begin
                             al_s0_inst  = if2_line64[47:16];
                             al_s0_is32b = 1'b1;
-                            if (if2_is32b[3]) begin
-                                al_next_straddle_valid = 1'b1;
-                                al_next_straddle_half  = if2_line64[63:48];
-                                al_next_straddle_pc    = if2_pc + 32'd4;
-                            end else begin
+                            if (!if2_is32b[3]) begin
                                 al_s1_valid = 1'b1;
                                 al_s1_pc    = if2_pc + 32'd4;
                                 al_s1_inst  = {16'd0, if2_line64[63:48]};
@@ -745,11 +768,7 @@ module fmx_ultra_top #(
                         end else begin
                             al_s0_inst  = {16'd0, if2_line64[47:32]};
                             al_s0_is32b = 1'b0;
-                            if (if2_is32b[3]) begin
-                                al_next_straddle_valid = 1'b1;
-                                al_next_straddle_half  = if2_line64[63:48];
-                                al_next_straddle_pc    = if2_pc + 32'd2;
-                            end else begin
+                            if (!if2_is32b[3]) begin
                                 al_s1_valid = 1'b1;
                                 al_s1_pc    = if2_pc + 32'd2;
                                 al_s1_inst  = {16'd0, if2_line64[63:48]};
@@ -1058,15 +1077,30 @@ module fmx_ultra_top #(
     // RAW/WAW hazard check + Slot-0-only serialization
     wire s0_writes_rd  = d0_wr_gpr && (s0_rd != 5'd0);
     wire s1_writes_rd  = d1_wr_gpr && (s1_rd != 5'd0);
-    wire raw_s1_vs_s0  = s0_writes_rd && ((s1_rs1 == s0_rd) || (!d1_use_imm && (s1_rs2 == s0_rd)));
+    wire raw_s1_vs_s0  = s0_writes_rd && ((s1_rs1 == s0_rd) || ((!d1_use_imm || d1_is_store) && (s1_rs2 == s0_rd)));
     wire waw_s1_vs_s0  = s0_writes_rd && s1_writes_rd && (s1_rd == s0_rd);
     wire lsu_conflict  = (d0_is_load || d0_is_store) && (d1_is_load || d1_is_store);
 
+    // Load-use hazard detection against EX1 loads (result ready in EX2)
+    wire [4:0] ex1_s0_ld_rd = (ex1_s0_valid && ex1_s0_is_load && ex1_s0_wr_gpr && (ex1_s0_rd != 5'd0)) ? ex1_s0_rd : 5'd0;
+    wire [4:0] ex1_s1_ld_rd = (ex1_s1_valid && ex1_s1_is_load && ex1_s1_wr_gpr && (ex1_s1_rd != 5'd0)) ? ex1_s1_rd : 5'd0;
+    wire s0_uses_rs1 = id_s0_valid && (s0_opc != OPC_LUI) && (s0_opc != OPC_AUIPC) && (s0_opc != OPC_JAL);
+    wire s0_uses_rs2 = id_s0_valid && ((s0_opc == OPC_OP) || (s0_opc == OPC_STORE) || (s0_opc == OPC_BRANCH) ||
+                                       (s0_opc == OPC_CUSTOM0) || (s0_opc == OPC_CUSTOM1));
+    wire s0_load_use = ((ex1_s0_ld_rd != 5'd0) && ((s0_uses_rs1 && (s0_rs1 == ex1_s0_ld_rd)) || (s0_uses_rs2 && (s0_rs2 == ex1_s0_ld_rd)))) ||
+                       ((ex1_s1_ld_rd != 5'd0) && ((s0_uses_rs1 && (s0_rs1 == ex1_s1_ld_rd)) || (s0_uses_rs2 && (s0_rs2 == ex1_s1_ld_rd))));
+    wire s1_uses_rs2 = id_s1_valid && (!d1_use_imm || d1_is_store);
+    wire s1_load_use = ((ex1_s0_ld_rd != 5'd0) && ((s1_rs1 == ex1_s0_ld_rd) || (s1_uses_rs2 && (s1_rs2 == ex1_s0_ld_rd)))) ||
+                       ((ex1_s1_ld_rd != 5'd0) && ((s1_rs1 == ex1_s1_ld_rd) || (s1_uses_rs2 && (s1_rs2 == ex1_s1_ld_rd))));
+
     wire can_dual_issue = id_s0_valid && id_s1_valid && d1_eligible &&
                           !d0_serial && !zcmp_active && !d0_illegal &&
-                          !raw_s1_vs_s0 && !waw_s1_vs_s0 && !lsu_conflict;
+                          !raw_s1_vs_s0 && !waw_s1_vs_s0 && !lsu_conflict && !s1_load_use;
+    wire s1_replay = id_s0_valid && id_s1_valid && !can_dual_issue && !id_s0_pred_taken && !s0_load_use;
 
-    // 4R2W GPR read with simple bypass from EX1/EX2/WB
+    reg [31:0] dc_load_final;
+
+    // 4R2W GPR read with full bypass from EX1/EX2 (including EX2 loads)/WB
     function [31:0] fwd_gpr;
         input [4:0]  rs;
         input [31:0] rf_val;
@@ -1077,10 +1111,10 @@ module fmx_ultra_top #(
                 fwd_gpr = ex1_s1_alu_res;
             else if (ex1_s0_valid && ex1_s0_wr_gpr && (ex1_s0_rd == rs) && !ex1_s0_is_load && !ex1_s0_is_dsp_fpu)
                 fwd_gpr = ex1_s0_alu_res;
-            else if (ex2_s1_valid && ex2_s1_wr_gpr && (ex2_s1_rd == rs) && !ex2_s1_is_load)
-                fwd_gpr = ex2_s1_res;
-            else if (ex2_s0_valid && ex2_s0_wr_gpr && (ex2_s0_rd == rs) && !ex2_s0_is_load)
-                fwd_gpr = ex2_s0_res;
+            else if (ex2_s1_valid && ex2_s1_wr_gpr && (ex2_s1_rd == rs))
+                fwd_gpr = ex2_s1_is_load ? dc_load_final : ex2_s1_res;
+            else if (ex2_s0_valid && ex2_s0_wr_gpr && (ex2_s0_rd == rs))
+                fwd_gpr = ex2_s0_is_load ? dc_load_final : (ex2_s0_is_csr ? csr_rdata : (ex2_s0_is_dsp_fpu ? dsp_resp_data : ex2_s0_res));
             else if (commit_s1_ok && wb_s1_wr_gpr && (wb_s1_rd == rs))
                 fwd_gpr = wb_s1_data;
             else if (commit_s0_ok && wb_s0_wr_gpr && (wb_s0_rd == rs))
@@ -1144,9 +1178,6 @@ module fmx_ultra_top #(
     wire ex1_s0_trap = ex1_s0_valid && (ex1_s0_illegal || ex1_s0_bchk_fault);
     wire ex1_s1_trap = ex1_s1_valid && ex1_s1_bchk_fault;
 
-    wire global_stall = eprev_stall || dsp_busy || ex2_dsp_stall || zcmp_active;
-    wire trap_flush   = commit_s0_trap || (commit_s0_ok && wb_s0_is_mret);
-
     // -------------------------------------------------------------------------
     // EX2/MEM Stage: D$ Access, Strict Trap Squash Gate, 2-Entry Coalescing MSHR
     // -------------------------------------------------------------------------
@@ -1159,10 +1190,18 @@ module fmx_ultra_top #(
     wire [31:0] mem_req_addr  = mem_s0_req ? ex2_s0_mem_addr   : ex2_s1_mem_addr;
     wire [31:0] mem_req_wdata = mem_s0_req ? ex2_s0_store_data : ex2_s1_store_data;
     wire [4:0]  mem_req_rd    = mem_s0_req ? ex2_s0_rd         : ex2_s1_rd;
+    wire [2:0]  mem_req_f3    = mem_s0_req ? ex2_s0_mem_f3     : ex2_s1_mem_f3;
 
     wire [IDX_BITS-1:0] dc_idx = mem_req_addr[IDX_BITS+4:5];
     wire [TAG_BITS-1:0] dc_tag_in = mem_req_addr[31:IDX_BITS+5];
     wire                dc_hit = dc_valid[dc_idx] && (dc_tag[dc_idx] == dc_tag_in);
+
+    // Stall EX2 on D$ load miss (wait for MSHR refill) or store-queue full
+    wire ex2_mem_stall = (mem_req_valid && !mem_req_is_we && !dc_hit) ||
+                         (mem_req_valid &&  mem_req_is_we && stq_valid);
+    wire ex2_stall     = ex2_dsp_stall || ex2_mem_stall;
+    wire global_stall  = eprev_stall || dsp_busy || ex2_stall || zcmp_active;
+    wire trap_flush    = commit_s0_trap || (commit_s0_ok && wb_s0_is_mret);
 
     reg [31:0] dc_load_word;
     always @(*) begin
@@ -1178,6 +1217,53 @@ module fmx_ultra_top #(
             3'd7: dc_load_word = dc_data[dc_idx][255:224];
         endcase
     end
+
+    // Sub-word load extraction (LB/LH/LW/LBU/LHU)
+    reg [7:0]  dc_load_byte;
+    reg [15:0] dc_load_half;
+    always @(*) begin
+        case (mem_req_addr[1:0])
+            2'b00: dc_load_byte = dc_load_word[7:0];
+            2'b01: dc_load_byte = dc_load_word[15:8];
+            2'b10: dc_load_byte = dc_load_word[23:16];
+            2'b11: dc_load_byte = dc_load_word[31:24];
+        endcase
+        dc_load_half = mem_req_addr[1] ? dc_load_word[31:16] : dc_load_word[15:0];
+        case (mem_req_f3)
+            3'b000: dc_load_final = {{24{dc_load_byte[7]}}, dc_load_byte};
+            3'b001: dc_load_final = {{16{dc_load_half[15]}}, dc_load_half};
+            3'b100: dc_load_final = {24'd0, dc_load_byte};
+            3'b101: dc_load_final = {16'd0, dc_load_half};
+            default: dc_load_final = dc_load_word;
+        endcase
+    end
+
+    // Sub-word store lane alignment & byte enables (SB/SH/SW)
+    reg [3:0]  mem_wstrb_aligned;
+    reg [31:0] mem_wdata_aligned;
+    always @(*) begin
+        case (mem_req_f3[1:0])
+            2'b00: begin
+                mem_wstrb_aligned = 4'b0001 << mem_req_addr[1:0];
+                mem_wdata_aligned = {4{mem_req_wdata[7:0]}};
+            end
+            2'b01: begin
+                mem_wstrb_aligned = mem_req_addr[1] ? 4'b1100 : 4'b0011;
+                mem_wdata_aligned = {2{mem_req_wdata[15:0]}};
+            end
+            default: begin
+                mem_wstrb_aligned = 4'b1111;
+                mem_wdata_aligned = mem_req_wdata;
+            end
+        endcase
+    end
+
+    wire [31:0] dc_wr_merged = {
+        mem_wstrb_aligned[3] ? mem_wdata_aligned[31:24] : dc_load_word[31:24],
+        mem_wstrb_aligned[2] ? mem_wdata_aligned[23:16] : dc_load_word[23:16],
+        mem_wstrb_aligned[1] ? mem_wdata_aligned[15:8]  : dc_load_word[15:8],
+        mem_wstrb_aligned[0] ? mem_wdata_aligned[7:0]   : dc_load_word[7:0]
+    };
 
     // Cap-NoC Master Outputs (carrying active_epoch[15:0] atomically!)
     reg        noc_req_valid_r;
@@ -1251,6 +1337,7 @@ module fmx_ultra_top #(
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             pc_q              <= RESET_VECTOR;
+            if1_in_straddle   <= 1'b0;
             bp_upd_valid_q    <= 1'b0;
             bp_upd_btb_idx_q  <= 7'd0;
             bp_upd_btb_tag_q  <= 24'd0;
@@ -1414,14 +1501,14 @@ module fmx_ultra_top #(
             // -----------------------------------------------------------------
             // 3. EX2/MEM -> WB & D$ / 2-Entry Coalescing MSHR Allocation
             // -----------------------------------------------------------------
-            if (ex2_dsp_stall) begin
+            if (ex2_stall) begin
                 wb_s0_valid <= 1'b0;
                 wb_s1_valid <= 1'b0;
             end else begin
                 wb_s0_valid      <= ex2_s0_valid && !commit_s0_trap;
                 wb_s0_pc         <= ex2_s0_pc;
                 wb_s0_data       <= ex2_s0_is_csr  ? csr_rdata :
-                                    ex2_s0_is_load ? dc_load_word :
+                                    ex2_s0_is_load ? dc_load_final :
                                     ex2_s0_is_dsp_fpu ? dsp_resp_data :
                                     ex2_s0_res;
                 wb_s0_rd         <= ex2_s0_rd;
@@ -1438,29 +1525,29 @@ module fmx_ultra_top #(
                 // Unconditionally squash Slot 1 WB if Slot 0 traps!
                 wb_s1_valid  <= ex2_s1_valid && !ex2_s0_trap && !commit_s0_trap;
                 wb_s1_pc     <= ex2_s1_pc;
-                wb_s1_data   <= ex2_s1_is_load ? dc_load_word : ex2_s1_res;
+                wb_s1_data   <= ex2_s1_is_load ? dc_load_final : ex2_s1_res;
                 wb_s1_rd     <= ex2_s1_rd;
                 wb_s1_wr_gpr <= ex2_s1_wr_gpr;
             end
 
             if (mem_req_valid && !ex2_dsp_stall) begin
-                if (mem_req_is_we) begin
-                    // Write-through to Cap-NoC STQ (never fires if Slot 0 trapped!)
+                if (mem_req_is_we && !stq_valid) begin
+                    // Write-through to Cap-NoC STQ (never fires if Slot 0 trapped or STQ full!)
                     stq_valid <= 1'b1;
                     stq_addr  <= mem_req_addr;
-                    stq_wdata <= mem_req_wdata;
-                    stq_wstrb <= 4'hF;
+                    stq_wdata <= mem_wdata_aligned;
+                    stq_wstrb <= mem_wstrb_aligned;
                     stq_epoch <= active_epoch;
                     if (dc_hit) begin
                         case (mem_req_addr[4:2])
-                            3'd0: dc_data[dc_idx][31:0]    <= mem_req_wdata;
-                            3'd1: dc_data[dc_idx][63:32]   <= mem_req_wdata;
-                            3'd2: dc_data[dc_idx][95:64]   <= mem_req_wdata;
-                            3'd3: dc_data[dc_idx][127:96]  <= mem_req_wdata;
-                            3'd4: dc_data[dc_idx][159:128] <= mem_req_wdata;
-                            3'd5: dc_data[dc_idx][191:160] <= mem_req_wdata;
-                            3'd6: dc_data[dc_idx][223:192] <= mem_req_wdata;
-                            3'd7: dc_data[dc_idx][255:224] <= mem_req_wdata;
+                            3'd0: dc_data[dc_idx][31:0]    <= dc_wr_merged;
+                            3'd1: dc_data[dc_idx][63:32]   <= dc_wr_merged;
+                            3'd2: dc_data[dc_idx][95:64]   <= dc_wr_merged;
+                            3'd3: dc_data[dc_idx][127:96]  <= dc_wr_merged;
+                            3'd4: dc_data[dc_idx][159:128] <= dc_wr_merged;
+                            3'd5: dc_data[dc_idx][191:160] <= dc_wr_merged;
+                            3'd6: dc_data[dc_idx][223:192] <= dc_wr_merged;
+                            3'd7: dc_data[dc_idx][255:224] <= dc_wr_merged;
                         endcase
                     end
                 end else if (!dc_hit) begin
@@ -1507,7 +1594,7 @@ module fmx_ultra_top #(
             if (trap_flush) begin
                 ex2_s0_valid <= 1'b0;
                 ex2_s1_valid <= 1'b0;
-            end else if (!eprev_stall && !ex2_dsp_stall) begin
+            end else if (!eprev_stall && !ex2_stall) begin
                 ex2_s0_valid      <= ex1_s0_valid;
                 ex2_s0_pc         <= ex1_s0_pc;
                 ex2_s0_res        <= (ex1_s0_is_jal || ex1_s0_is_jalr) ?
@@ -1520,6 +1607,7 @@ module fmx_ultra_top #(
                 ex2_s0_wr_fpr     <= ex1_s0_wr_fpr;
                 ex2_s0_is_load    <= ex1_s0_is_load;
                 ex2_s0_is_store   <= ex1_s0_is_store;
+                ex2_s0_mem_f3     <= ex1_s0_inst[14:12];
                 ex2_s0_is_csr     <= ex1_s0_is_csr;
                 ex2_s0_csr_addr   <= ex1_s0_inst[31:20];
                 ex2_s0_csr_wdata  <= ex1_s0_op_a;
@@ -1541,6 +1629,7 @@ module fmx_ultra_top #(
                 ex2_s1_wr_gpr     <= ex1_s1_wr_gpr;
                 ex2_s1_is_load    <= ex1_s1_is_load;
                 ex2_s1_is_store   <= ex1_s1_is_store;
+                ex2_s1_mem_f3     <= ex1_s1_inst[14:12];
                 ex2_s1_trap       <= ex1_s1_trap;
                 ex2_s1_trap_cause <= CAUSE_BOUNDS;
             end
@@ -1562,9 +1651,9 @@ module fmx_ultra_top #(
                 end
             end
 
-            // Latch branch predictor update payload in EX1
-            bp_upd_valid_q <= br_is_ctrl && !trap_flush;
-            if (br_is_ctrl && !trap_flush) begin
+            // Latch branch predictor update payload in EX1 (only when EX1 advances)
+            bp_upd_valid_q <= br_is_ctrl && !trap_flush && !eprev_stall && !ex2_stall;
+            if (br_is_ctrl && !trap_flush && !eprev_stall && !ex2_stall) begin
                 bp_upd_btb_idx_q <= btb_upd_idx;
                 bp_upd_btb_tag_q <= btb_upd_tag;
                 bp_upd_target_q  <= br_actual_target;
@@ -1589,6 +1678,9 @@ module fmx_ultra_top #(
             // 5. ID/ISSUE -> EX1 (with exact branch_flush / trap_flush squash)
             // -----------------------------------------------------------------
             if (trap_flush || branch_flush) begin
+                ex1_s0_valid <= 1'b0;
+                ex1_s1_valid <= 1'b0;
+            end else if (!global_stall && s0_load_use) begin
                 ex1_s0_valid <= 1'b0;
                 ex1_s1_valid <= 1'b0;
             end else if (!global_stall) begin
@@ -1648,25 +1740,36 @@ module fmx_ultra_top #(
                 id_s0_valid    <= 1'b0;
                 id_s1_valid    <= 1'b0;
                 straddle_valid <= 1'b0;
-            end else if (!global_stall) begin
-                id_s0_valid       <= al_s0_valid;
-                id_s0_pc          <= al_s0_pc;
-                id_s0_inst_raw    <= al_s0_inst;
-                id_s0_is32b       <= al_s0_is32b;
-                id_s0_pred_taken  <= if2_pred_taken;
-                id_s0_pred_target <= if2_pred_target;
+            end else if (!global_stall && !s0_load_use) begin
+                if (s1_replay) begin
+                    // Replay unissued Slot 1 into Slot 0 (never drop Slot 1!)
+                    id_s0_valid       <= 1'b1;
+                    id_s0_pc          <= id_s1_pc;
+                    id_s0_inst_raw    <= id_s1_inst_raw;
+                    id_s0_is32b       <= id_s1_is32b;
+                    id_s0_pred_taken  <= 1'b0;
+                    id_s0_pred_target <= 32'd0;
+                    id_s1_valid       <= 1'b0;
+                end else begin
+                    id_s0_valid       <= al_s0_valid;
+                    id_s0_pc          <= al_s0_pc;
+                    id_s0_inst_raw    <= al_s0_inst;
+                    id_s0_is32b       <= al_s0_is32b;
+                    id_s0_pred_taken  <= if2_pred_taken;
+                    id_s0_pred_target <= if2_pred_target;
 
-                id_s1_valid       <= al_s1_valid;
-                id_s1_pc          <= al_s1_pc;
-                id_s1_inst_raw    <= al_s1_inst;
-                id_s1_is32b       <= al_s1_is32b;
+                    id_s1_valid       <= al_s1_valid;
+                    id_s1_pc          <= al_s1_pc;
+                    id_s1_inst_raw    <= al_s1_inst;
+                    id_s1_is32b       <= al_s1_is32b;
 
-                if (if1_ic_hit) begin
-                    straddle_valid <= 1'b0;
-                end else if (al_next_straddle_valid) begin
-                    straddle_valid <= 1'b1;
-                    straddle_half  <= al_next_straddle_half;
-                    straddle_pc    <= al_next_straddle_pc;
+                    if (if1_ic_hit) begin
+                        straddle_valid <= 1'b0;
+                    end else if (al_next_straddle_valid) begin
+                        straddle_valid <= 1'b1;
+                        straddle_half  <= al_next_straddle_half;
+                        straddle_pc    <= al_next_straddle_pc;
+                    end
                 end
             end
 
@@ -1674,15 +1777,18 @@ module fmx_ultra_top #(
             // 7. IF1 -> IF2 & PC Update
             // -----------------------------------------------------------------
             if (commit_s0_trap) begin
-                pc_q      <= mtvec_out;
-                if2_valid <= 1'b0;
+                pc_q            <= mtvec_out;
+                if2_valid       <= 1'b0;
+                if1_in_straddle <= 1'b0;
             end else if (commit_s0_ok && wb_s0_is_mret) begin
-                pc_q      <= mepc_out;
-                if2_valid <= 1'b0;
+                pc_q            <= mepc_out;
+                if2_valid       <= 1'b0;
+                if1_in_straddle <= 1'b0;
             end else if (branch_flush) begin
-                pc_q      <= br_actual_target;
-                if2_valid <= 1'b0;
-            end else if (!global_stall) begin
+                pc_q            <= br_actual_target;
+                if2_valid       <= 1'b0;
+                if1_in_straddle <= 1'b0;
+            end else if (!global_stall && !s0_load_use && !s1_replay) begin
                 if (if1_ic_hit) begin
                     if2_valid          <= 1'b1;
                     if2_pc             <= pc_q;
@@ -1693,7 +1799,17 @@ module fmx_ultra_top #(
                     if2_straddle_valid <= al_next_straddle_valid ? 1'b1 : straddle_valid;
                     if2_straddle_half  <= al_next_straddle_valid ? al_next_straddle_half : straddle_half;
                     if2_straddle_pc    <= al_next_straddle_valid ? al_next_straddle_pc   : straddle_pc;
-                    pc_q               <= if1_pred_taken ? if1_pred_target : ({pc_q[31:3], 3'b000} + 32'd8);
+                    if (if1_in_straddle) begin
+                        if1_in_straddle <= 1'b0;
+                        pc_q            <= if1_pred_taken ? if1_pred_target
+                                                          : ({pc_q[31:3], 3'b000} + (if1_predec_is32b[1] ? 32'd6 : 32'd4));
+                    end else if ((pc_q[2:1] == 2'b11) && if1_predec_is32b[3]) begin
+                        if1_in_straddle <= 1'b1;
+                        pc_q            <= {pc_q[31:3], 3'b000} + 32'd8;
+                    end else begin
+                        if1_in_straddle <= 1'b0;
+                        pc_q            <= if1_pred_taken ? if1_pred_target : (pc_q + if1_step_bytes);
+                    end
                 end else begin
                     if2_valid <= 1'b0;
                     // I$ miss allocates into 2-entry MSHR (coalesces if line matches)

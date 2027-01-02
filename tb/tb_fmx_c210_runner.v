@@ -72,6 +72,7 @@ module tb_fmx_c210_runner;
                          mem[dm_base + 16'd1], mem[dm_base + 16'd0]};
     assign dtcm_fault = 1'b0;
 
+`ifndef NO_HIER_REGS
     fmx_pro_top #(
         .RESET_VEC (32'h0000_0000),
         .ITCM_BASE (32'h0000_0000),
@@ -79,6 +80,9 @@ module tb_fmx_c210_runner;
         .DTCM_BASE (32'h0000_0000),
         .DTCM_SIZE (32'h0001_0000)
     ) u_dut (
+`else
+    fmx_pro_top u_dut (
+`endif
         .clk              (clk),
         .rst_n            (rst_n),
         .ext_irq          (1'b0),
