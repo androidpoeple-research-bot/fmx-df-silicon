@@ -271,8 +271,13 @@ jobs:
           pathlib.Path(sys.argv[2]).write_text("\n".join(f"{b:02x}" for b in data) + "\n", encoding="utf-8")
           PYEOF
 
+          CHPARAM=""
+          if [ "${TOP_MOD}" = "fmx_pro_top" ]; then
+            CHPARAM="chparam -set DTCM_BASE 0 fmx_pro_top;"
+          fi
           yosys -p "
             read_verilog -Irtl/v2 ${RTL_FILES};
+            ${CHPARAM}
             synth -top ${TOP_MOD} -flatten;
             abc -g cmos2;
             opt_clean -purge;
@@ -380,7 +385,7 @@ jobs:
             read_verilog -Irtl/v2 ${RTL_FILES};
             synth -top ${TOP_MOD} -flatten -noabc;
             dfflibmap -liberty /tmp/nangate45.lib;
-            abc -liberty /tmp/nangate45.lib;
+            abc -fast -liberty /tmp/nangate45.lib;
             stat -liberty /tmp/nangate45.lib
           " > out/power_synth.log
 
