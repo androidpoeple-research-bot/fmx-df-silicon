@@ -30,10 +30,29 @@ permissions:
 
 jobs:
   baremetal-c-bench:
-    name: Bare-Metal RV32IC C Benchmark (FMX-C110)
+    name: Bare-Metal RV32IC C Benchmark (${{ matrix.sku }})
     if: ${{ inputs.suite == 'all' || inputs.suite == 'baremetal-c-bench' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - core: c110
+            sku: FMX-C110
+            tb: tb_fmx_c110_runner
+            tb_file: tb/tb_fmx_c110_runner.v
+            rtl_files: "rtl/v2/fmx_v2_rvc_dec.v rtl/v2/fmx_v2_alu_bchk.v rtl/v2/fmx_v2_csr_epoch.v rtl/v2/fmx_nano_top.v"
+          - core: c210
+            sku: FMX-C210
+            tb: tb_fmx_c210_runner
+            tb_file: tb/tb_fmx_c210_runner.v
+            rtl_files: "rtl/v2/fmx_v2_rvc_dec.v rtl/v2/fmx_v2_alu_bchk.v rtl/v2/fmx_v2_csr_epoch.v rtl/v2/fmx_v2_dsp_fpu.v rtl/v2/fmx_v2_zcmp_fsm.v rtl/v2/fmx_pro_top.v"
+          - core: c320
+            sku: FMX-C320
+            tb: tb_fmx_c320_runner
+            tb_file: tb/tb_fmx_c320_runner.v
+            rtl_files: "rtl/v2/fmx_v2_rvc_dec.v rtl/v2/fmx_v2_alu_bchk.v rtl/v2/fmx_v2_csr_epoch.v rtl/v2/fmx_v2_dsp_fpu.v rtl/v2/fmx_v2_zcmp_fsm.v rtl/v2/fmx_ultra_top.v"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -43,10 +62,17 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq gcc-riscv64-unknown-elf verilator
 
-      - name: Cross-compile C microbenchmark and execute on FMX-C110 Verilator RTL
+      - name: Cross-compile C microbenchmark and execute on Verilator RTL
+        env:
+          SKU: ${{ matrix.sku }}
+          TB_NAME: ${{ matrix.tb }}
+          TB_FILE: ${{ matrix.tb_file }}
+          RTL_FILES: ${{ matrix.rtl_files }}
         run: |
           set -euo pipefail
           mkdir -p out
+          read -r -a RTL_ARR <<< "${RTL_FILES}"
+
           riscv64-unknown-elf-gcc \
             -march=rv32ic -mabi=ilp32 -O2 -ffreestanding -nostdlib -nostartfiles \
             -Wl,-T,bench/link.ld \
@@ -57,38 +83,35 @@ jobs:
           import pathlib, sys
           data = pathlib.Path(sys.argv[1]).read_bytes()
           pathlib.Path(sys.argv[2]).write_text("\n".join(f"{b:02x}" for b in data) + "\n", encoding="utf-8")
-          print(f"Generated {len(data)} bytes hex image: {sys.argv[2]}")
           PYEOF
 
-          V2_LEAVES=(
-            rtl/v2/fmx_v2_rvc_dec.v
-            rtl/v2/fmx_v2_alu_bchk.v
-            rtl/v2/fmx_v2_csr_epoch.v
-          )
-          verilator --binary --timing --top-module tb_fmx_c110_runner --timescale 1ns/1ps \
+          verilator --binary --timing --top-module "${TB_NAME}" --timescale 1ns/1ps -Irtl/v2 \
             -Wno-TIMESCALEMOD -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNOPTFLAT -Wno-BLKSEQ -Wno-INITIALDLY -Wno-LATCH \
             -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Wno-VARHIDDEN -Wno-SYNCASYNCNET \
             -Wno-EOFNEWLINE -Wno-CASEINCOMPLETE -Wno-UNSIGNED -Wno-PINCONNECTEMPTY \
             --Mdir out/obj_bench \
-            "${V2_LEAVES[@]}" rtl/v2/fmx_nano_top.v tb/tb_fmx_c110_runner.v
-          ./out/obj_bench/Vtb_fmx_c110_runner +HEX=out/fmx_microbench.hex +EXP_SIG=d1187fae +MAX_CYC=200000 \
+            "${RTL_ARR[@]}" "${TB_FILE}"
+          "./out/obj_bench/V${TB_NAME}" +HEX=out/fmx_microbench.hex +EXP_SIG=d1187fae +MAX_CYC=200000 \
             | tee out/baremetal_bench.log
-          grep -q "PASS: tb_fmx_c110_runner" out/baremetal_bench.log
+          grep -q "PASS: ${TB_NAME}" out/baremetal_bench.log
 
-          python3 - out/baremetal_bench.log << 'PYEOF'
+          python3 - out/baremetal_bench.log "${SKU}" << 'PYEOF'
           import re, sys
           txt = open(sys.argv[1], encoding="utf-8").read()
+          sku = sys.argv[2]
           m = re.search(r"cycles=(\d+)\s+retired=(\d+)", txt)
           if m:
               cyc, ret = int(m.group(1)), int(m.group(2))
               ipc = ret / max(1, cyc)
-              print(f"FMX-C110 Bare-Metal C Real IPC: {ipc:.4f} (retired={ret}, cycles={cyc})")
+              print(f"{sku} Bare-Metal C Real IPC: {ipc:.4f} (retired={ret}, cycles={cyc})")
           PYEOF
 
       - name: Write benchmark summary
+        env:
+          SKU: ${{ matrix.sku }}
         run: |
           {
-            echo "### Bare-Metal RV32IC C Benchmark (FMX-C110)"
+            echo "### Bare-Metal RV32IC C Benchmark (${SKU})"
             echo '```text'
             cat out/bench_size.log
             cat out/baremetal_bench.log
@@ -98,7 +121,7 @@ jobs:
       - name: Upload benchmark artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: baremetal-c-bench
+          name: baremetal-c-bench-${{ matrix.core }}
           path: |
             out/fmx_microbench.elf
             out/fmx_microbench.hex
@@ -107,10 +130,29 @@ jobs:
           retention-days: 14
 
   random-difftest:
-    name: Golden ISS vs RTL Random Difftest (FMX-C110)
+    name: Golden ISS vs RTL Random Difftest (${{ matrix.sku }})
     if: ${{ inputs.suite == 'all' || inputs.suite == 'random-difftest' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - core: c110
+            sku: FMX-C110
+            tb: tb_fmx_c110_runner
+            tb_file: tb/tb_fmx_c110_runner.v
+            rtl_files: "rtl/v2/fmx_v2_rvc_dec.v rtl/v2/fmx_v2_alu_bchk.v rtl/v2/fmx_v2_csr_epoch.v rtl/v2/fmx_nano_top.v"
+          - core: c210
+            sku: FMX-C210
+            tb: tb_fmx_c210_runner
+            tb_file: tb/tb_fmx_c210_runner.v
+            rtl_files: "rtl/v2/fmx_v2_rvc_dec.v rtl/v2/fmx_v2_alu_bchk.v rtl/v2/fmx_v2_csr_epoch.v rtl/v2/fmx_v2_dsp_fpu.v rtl/v2/fmx_v2_zcmp_fsm.v rtl/v2/fmx_pro_top.v"
+          - core: c320
+            sku: FMX-C320
+            tb: tb_fmx_c320_runner
+            tb_file: tb/tb_fmx_c320_runner.v
+            rtl_files: "rtl/v2/fmx_v2_rvc_dec.v rtl/v2/fmx_v2_alu_bchk.v rtl/v2/fmx_v2_csr_epoch.v rtl/v2/fmx_v2_dsp_fpu.v rtl/v2/fmx_v2_zcmp_fsm.v rtl/v2/fmx_ultra_top.v"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -122,43 +164,49 @@ jobs:
 
       - name: Run Golden ISS vs Verilator RTL lockstep Difftest
         env:
+          CORE: ${{ matrix.core }}
+          SKU: ${{ matrix.sku }}
+          TB_NAME: ${{ matrix.tb }}
+          TB_FILE: ${{ matrix.tb_file }}
+          RTL_FILES: ${{ matrix.rtl_files }}
           DT_SEED: ${{ inputs.difftest_seed }}
           DT_COUNT: ${{ inputs.difftest_count }}
         run: |
           set -euo pipefail
           mkdir -p out
+          read -r -a RTL_ARR <<< "${RTL_FILES}"
+
           python3 scripts/run_v2_difftest.py \
+            --core "${CORE}" \
             --seed "${DT_SEED}" \
             --count "${DT_COUNT}" \
             --hex-out out/difftest.hex | tee out/difftest_golden.log
 
-          V2_LEAVES=(
-            rtl/v2/fmx_v2_rvc_dec.v
-            rtl/v2/fmx_v2_alu_bchk.v
-            rtl/v2/fmx_v2_csr_epoch.v
-          )
-          verilator --binary --timing --top-module tb_fmx_c110_runner --timescale 1ns/1ps \
+          verilator --binary --timing --top-module "${TB_NAME}" --timescale 1ns/1ps -Irtl/v2 \
             -Wno-TIMESCALEMOD -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC -Wno-UNOPTFLAT -Wno-BLKSEQ -Wno-INITIALDLY -Wno-LATCH \
             -Wno-DECLFILENAME -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Wno-VARHIDDEN -Wno-SYNCASYNCNET \
             -Wno-EOFNEWLINE -Wno-CASEINCOMPLETE -Wno-UNSIGNED -Wno-PINCONNECTEMPTY \
             --Mdir out/obj_difftest \
-            "${V2_LEAVES[@]}" rtl/v2/fmx_nano_top.v tb/tb_fmx_c110_runner.v
-          ./out/obj_difftest/Vtb_fmx_c110_runner \
+            "${RTL_ARR[@]}" "${TB_FILE}"
+          "./out/obj_difftest/V${TB_NAME}" \
             +HEX=out/difftest.hex \
             +DUMP_REGS=out/rtl_regs.txt \
             +MAX_CYC=200000 | tee out/difftest_rtl.log
-          grep -q "PASS: tb_fmx_c110_runner" out/difftest_rtl.log
+          grep -q "PASS: ${TB_NAME}" out/difftest_rtl.log
 
           python3 scripts/run_v2_difftest.py \
+            --core "${CORE}" \
             --seed "${DT_SEED}" \
             --count "${DT_COUNT}" \
             --rtl-regs out/rtl_regs.txt | tee out/difftest_verify.log
-          grep -q "PASS: FMX-C110 Difftest" out/difftest_verify.log
+          grep -q "PASS: ${SKU} Difftest" out/difftest_verify.log
 
       - name: Write Difftest summary
+        env:
+          SKU: ${{ matrix.sku }}
         run: |
           {
-            echo "### Golden ISS vs RTL Random Difftest (FMX-C110)"
+            echo "### Golden ISS vs RTL Random Difftest (${SKU})"
             echo '```text'
             cat out/difftest_rtl.log
             cat out/difftest_verify.log
@@ -168,15 +216,31 @@ jobs:
       - name: Upload Difftest artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: random-difftest
+          name: random-difftest-${{ matrix.core }}
           path: out/*.log
           retention-days: 14
 
   gate-level-sim:
-    name: Post-Synthesis CMOS Gate-Level Simulation (GLS)
+    name: Post-Synthesis CMOS Gate-Level Simulation (${{ matrix.sku }})
     if: ${{ inputs.suite == 'all' || inputs.suite == 'gate-level-sim' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - core: c110
+            sku: FMX-C110
+            top: fmx_nano_top
+            tb: tb_fmx_c110_runner
+            tb_file: tb/tb_fmx_c110_runner.v
+            rtl_files: "rtl/v2/fmx_v2_rvc_dec.v rtl/v2/fmx_v2_alu_bchk.v rtl/v2/fmx_v2_csr_epoch.v rtl/v2/fmx_nano_top.v"
+          - core: c210
+            sku: FMX-C210
+            top: fmx_pro_top
+            tb: tb_fmx_c210_runner
+            tb_file: tb/tb_fmx_c210_runner.v
+            rtl_files: "rtl/v2/fmx_v2_rvc_dec.v rtl/v2/fmx_v2_alu_bchk.v rtl/v2/fmx_v2_csr_epoch.v rtl/v2/fmx_v2_dsp_fpu.v rtl/v2/fmx_v2_zcmp_fsm.v rtl/v2/fmx_pro_top.v"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -186,7 +250,12 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq yosys iverilog gcc-riscv64-unknown-elf
 
-      - name: Synthesize FMX-C110 to flattened CMOS2 gate-level netlist and run GLS
+      - name: Synthesize to flattened CMOS2 gate-level netlist and run GLS
+        env:
+          TOP_MOD: ${{ matrix.top }}
+          TB_NAME: ${{ matrix.tb }}
+          TB_FILE: ${{ matrix.tb_file }}
+          RTL_FILES: ${{ matrix.rtl_files }}
         run: |
           set -euo pipefail
           mkdir -p out
@@ -203,28 +272,30 @@ jobs:
           PYEOF
 
           yosys -p "
-            read_verilog rtl/v2/fmx_v2_rvc_dec.v rtl/v2/fmx_v2_alu_bchk.v rtl/v2/fmx_v2_csr_epoch.v rtl/v2/fmx_nano_top.v;
-            synth -top fmx_nano_top -flatten;
+            read_verilog -Irtl/v2 ${RTL_FILES};
+            synth -top ${TOP_MOD} -flatten;
             abc -g cmos2;
             opt_clean -purge;
             stat;
-            write_verilog -noattr out/fmx_nano_top_gl.v
+            write_verilog -noattr out/${TOP_MOD}_gl.v
           " | tee out/gls_synth.log
 
           grep -Fq "Number of cells:" out/gls_synth.log
-          grep -Eq "assign _[0-9]+_" out/fmx_nano_top_gl.v
+          grep -Eq "assign _[0-9]+_" "out/${TOP_MOD}_gl.v"
 
           iverilog -g2005 -DNO_HIER_REGS \
             -o out/tb_gls.vvp \
-            out/fmx_nano_top_gl.v tb/tb_fmx_c110_runner.v
+            "out/${TOP_MOD}_gl.v" "${TB_FILE}"
           vvp out/tb_gls.vvp +HEX=out/fmx_microbench.hex +EXP_SIG=d1187fae +MAX_CYC=200000 \
             | tee out/gls_sim.log
-          grep -q "PASS: tb_fmx_c110_runner" out/gls_sim.log
+          grep -q "PASS: ${TB_NAME}" out/gls_sim.log
 
       - name: Write GLS summary
+        env:
+          SKU: ${{ matrix.sku }}
         run: |
           {
-            echo "### Post-Synthesis CMOS2 Gate-Level Simulation (FMX-C110)"
+            echo "### Post-Synthesis CMOS2 Gate-Level Simulation (${SKU})"
             echo '```text'
             grep -E "Number of cells:|\$_NAND_|\$_NOR_|\$_NOT_|\$_DFF" out/gls_synth.log | tail -n 12 || true
             cat out/gls_sim.log
@@ -234,17 +305,42 @@ jobs:
       - name: Upload GLS artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: gate-level-sim
+          name: gate-level-sim-${{ matrix.core }}
           path: |
             out/gls_synth.log
             out/gls_sim.log
           retention-days: 14
 
   vcd-workload-power:
-    name: Workload-Driven VCD Toggle & Dynamic Power Audit
+    name: Workload-Driven VCD Dynamic Power (${{ matrix.sku }})
     if: ${{ inputs.suite == 'all' || inputs.suite == 'vcd-workload-power' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - core: c110
+            sku: FMX-C110
+            top: fmx_nano_top
+            tb: tb_fmx_c110_runner
+            tb_file: tb/tb_fmx_c110_runner.v
+            freq_mhz: "504.3"
+            rtl_files: "rtl/v2/fmx_v2_rvc_dec.v rtl/v2/fmx_v2_alu_bchk.v rtl/v2/fmx_v2_csr_epoch.v rtl/v2/fmx_nano_top.v"
+          - core: c210
+            sku: FMX-C210
+            top: fmx_pro_top
+            tb: tb_fmx_c210_runner
+            tb_file: tb/tb_fmx_c210_runner.v
+            freq_mhz: "490.8"
+            rtl_files: "rtl/v2/fmx_v2_rvc_dec.v rtl/v2/fmx_v2_alu_bchk.v rtl/v2/fmx_v2_csr_epoch.v rtl/v2/fmx_v2_dsp_fpu.v rtl/v2/fmx_v2_zcmp_fsm.v rtl/v2/fmx_pro_top.v"
+          - core: c320
+            sku: FMX-C320
+            top: fmx_ultra_top
+            tb: tb_fmx_c320_runner
+            tb_file: tb/tb_fmx_c320_runner.v
+            freq_mhz: "523.6"
+            rtl_files: "rtl/v2/fmx_v2_rvc_dec.v rtl/v2/fmx_v2_alu_bchk.v rtl/v2/fmx_v2_csr_epoch.v rtl/v2/fmx_v2_dsp_fpu.v rtl/v2/fmx_v2_zcmp_fsm.v rtl/v2/fmx_ultra_top.v"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -255,9 +351,16 @@ jobs:
           sudo apt-get install -y -qq yosys iverilog gcc-riscv64-unknown-elf curl
 
       - name: Capture active-workload VCD and compute Nangate45 dynamic power
+        env:
+          TOP_MOD: ${{ matrix.top }}
+          TB_NAME: ${{ matrix.tb }}
+          TB_FILE: ${{ matrix.tb_file }}
+          FREQ_MHZ: ${{ matrix.freq_mhz }}
+          RTL_FILES: ${{ matrix.rtl_files }}
         run: |
           set -euo pipefail
           mkdir -p out
+          read -r -a RTL_ARR <<< "${RTL_FILES}"
           curl -fsSL --retry 3 \
             "https://raw.githubusercontent.com/The-OpenROAD-Project/OpenROAD-flow-scripts/master/flow/platforms/nangate45/lib/NangateOpenCellLibrary_typical.lib" \
             -o /tmp/nangate45.lib
@@ -274,31 +377,31 @@ jobs:
           PYEOF
 
           yosys -p "
-            read_verilog rtl/v2/fmx_v2_rvc_dec.v rtl/v2/fmx_v2_alu_bchk.v rtl/v2/fmx_v2_csr_epoch.v rtl/v2/fmx_nano_top.v;
-            synth -top fmx_nano_top -flatten -noabc;
+            read_verilog -Irtl/v2 ${RTL_FILES};
+            synth -top ${TOP_MOD} -flatten -noabc;
             dfflibmap -liberty /tmp/nangate45.lib;
             abc -liberty /tmp/nangate45.lib;
             stat -liberty /tmp/nangate45.lib
           " > out/power_synth.log
 
-          iverilog -g2005 -o out/tb_pwr.vvp \
-            rtl/v2/fmx_v2_rvc_dec.v rtl/v2/fmx_v2_alu_bchk.v rtl/v2/fmx_v2_csr_epoch.v \
-            rtl/v2/fmx_nano_top.v tb/tb_fmx_c110_runner.v
+          iverilog -g2005 -I rtl/v2 -o out/tb_pwr.vvp "${RTL_ARR[@]}" "${TB_FILE}"
           vvp out/tb_pwr.vvp +HEX=out/fmx_microbench.hex +EXP_SIG=d1187fae +VCD=out/workload.vcd +MAX_CYC=200000 \
             | tee out/power_sim.log
-          grep -q "PASS: tb_fmx_c110_runner" out/power_sim.log
+          grep -q "PASS: ${TB_NAME}" out/power_sim.log
 
           python3 scripts/vcd_power_report.py \
             --vcd out/workload.vcd \
             --yosys-log out/power_synth.log \
-            --freq-mhz 504.3 | tee out/vcd_power_report.log
+            --freq-mhz "${FREQ_MHZ}" | tee out/vcd_power_report.log
           grep -q "PASS: vcd_power_report" out/vcd_power_report.log
           rm -f out/workload.vcd out/tb_pwr.vvp
 
       - name: Write VCD power summary
+        env:
+          SKU: ${{ matrix.sku }}
         run: |
           {
-            echo "### Workload-Driven VCD Dynamic Power Audit (FMX-C110)"
+            echo "### Workload-Driven VCD Dynamic Power Audit (${SKU})"
             echo '```text'
             cat out/vcd_power_report.log
             echo '```'
@@ -307,7 +410,7 @@ jobs:
       - name: Upload VCD power report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: vcd-workload-power
+          name: vcd-workload-power-${{ matrix.core }}
           path: out/*.log
           retention-days: 14
 
