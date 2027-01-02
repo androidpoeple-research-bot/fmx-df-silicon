@@ -1110,7 +1110,7 @@ module fmx_ultra_top #(
             else if (ex1_s1_valid && ex1_s1_wr_gpr && (ex1_s1_rd == rs) && !ex1_s1_is_load)
                 fwd_gpr = ex1_s1_alu_res;
             else if (ex1_s0_valid && ex1_s0_wr_gpr && (ex1_s0_rd == rs) && !ex1_s0_is_load && !ex1_s0_is_dsp_fpu)
-                fwd_gpr = ex1_s0_alu_res;
+                fwd_gpr = (ex1_s0_is_jal || ex1_s0_is_jalr) ? (ex1_s0_pc + (ex1_s0_is32b ? 32'd4 : 32'd2)) : ex1_s0_alu_res;
             else if (ex2_s1_valid && ex2_s1_wr_gpr && (ex2_s1_rd == rs))
                 fwd_gpr = ex2_s1_is_load ? dc_load_final : ex2_s1_res;
             else if (ex2_s0_valid && ex2_s0_wr_gpr && (ex2_s0_rd == rs))
@@ -1286,7 +1286,17 @@ module fmx_ultra_top #(
         noc_req_id_r    = 2'd0;
 
         if (!noc_active) begin
-            if (mshr_valid[0] && !mshr_issued[0]) begin
+            // Drain older write-through store BEFORE any younger I$/D$ refill (preserves store-to-load ordering!)
+            if (stq_valid) begin
+                noc_req_valid_r = 1'b1;
+                noc_req_we_r    = 1'b1;
+                noc_req_addr_r  = stq_addr;
+                noc_req_wdata_r = stq_addr[2] ? {stq_wdata, 32'd0} : {32'd0, stq_wdata};
+                noc_req_wstrb_r = stq_addr[2] ? {stq_wstrb, 4'd0}  : {4'd0, stq_wstrb};
+                noc_req_epoch_r = stq_epoch;
+                noc_req_len_r   = 2'd0;
+                noc_req_id_r    = 2'd2;
+            end else if (mshr_valid[0] && !mshr_issued[0]) begin
                 noc_req_valid_r = 1'b1;
                 noc_req_we_r    = 1'b0;
                 noc_req_addr_r  = {mshr_line_addr[0], 5'd0};
@@ -1300,15 +1310,6 @@ module fmx_ultra_top #(
                 noc_req_epoch_r = mshr_epoch[1];
                 noc_req_len_r   = 2'd3;
                 noc_req_id_r    = 2'd1;
-            end else if (stq_valid) begin
-                noc_req_valid_r = 1'b1;
-                noc_req_we_r    = 1'b1;
-                noc_req_addr_r  = stq_addr;
-                noc_req_wdata_r = stq_addr[2] ? {stq_wdata, 32'd0} : {32'd0, stq_wdata};
-                noc_req_wstrb_r = stq_addr[2] ? {stq_wstrb, 4'd0}  : {4'd0, stq_wstrb};
-                noc_req_epoch_r = stq_epoch;
-                noc_req_len_r   = 2'd0;
-                noc_req_id_r    = 2'd2;
             end
         end
     end
