@@ -11,8 +11,6 @@
 // - SRAM-macro-ready 1-cycle synchronous I-SRAM & D-SRAM ports + optional USE_INTERNAL_SRAM
 // Strict Verilog-2005 (zero SystemVerilog constructs, zero latches).
 
-`include "fmx_v2_isa_defs.vh"
-
 module fmx_c520_ooo_top #(
     parameter RESET_PC          = 32'h0000_0000,
     parameter USE_INTERNAL_SRAM = 0
@@ -56,6 +54,8 @@ module fmx_c520_ooo_top #(
     output wire [31:0] mispredict_cnt,
     output wire [31:0] cycle_cnt
 );
+
+    `include "fmx_v2_isa_defs.vh"
 
     // -------------------------------------------------------------------------
     // Local ISA / microarchitecture constants

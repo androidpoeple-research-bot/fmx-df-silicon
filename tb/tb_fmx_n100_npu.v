@@ -179,6 +179,7 @@ module tb_fmx_n100_npu;
         input  [7:0]  addr;
         output [31:0] data;
         begin
+            @(negedge clk);
             mmio_re   = 1'b1;
             mmio_addr = addr;
             #1;

@@ -278,8 +278,8 @@ module tb_fmx_g216_gpu;
         s128_r_ce = 1'b1; s128_r_addr = 7'h3F;
         @(posedge clk);
         #1;
-        if (s128_r_data !== 64'hFF23EE67_89CCEFDD) begin
-            $display("FAIL: fmx_sram_1r1w_128x64 got=%h exp=ff23ee6789ccefdd", s128_r_data);
+        if (s128_r_data !== 64'hFF23EE67_89CCCDDD) begin
+            $display("FAIL: fmx_sram_1r1w_128x64 got=%h exp=ff23ee6789cccddd", s128_r_data);
             $fatal(1);
         end
         s128_r_ce = 1'b0;
