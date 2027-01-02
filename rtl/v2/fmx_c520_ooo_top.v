@@ -918,7 +918,11 @@ module fmx_c520_ooo_top #(
     wire [5:0] d1_pd  = d1_has_rd   ? freelist[d1_fl_idx] : 6'd0;
     wire [5:0] d1_old = d1_has_rd   ? (d1_waw_rd ? d0_pd : spec_rat[d1_rd]) : 6'd0;
 
-    // Ready wakeup check including CDB bypass from Pipe 0 / Pipe 1 / Pipe 2
+    // Commit-stage CSR writeback broadcast for same-cycle dispatch & IQ CAM wakeup
+    wire       csr_wb_valid = commit0_en && h0_is_csr && (rob_new_preg[h0] != 6'd0);
+    wire [5:0] csr_wb_pd    = rob_new_preg[h0];
+
+    // Ready wakeup check including CDB bypass from Pipe 0 / Pipe 1 / Pipe 2 / CSR commit
     function cdb_ready_chk;
         input [5:0] ps;
         begin
@@ -931,6 +935,8 @@ module fmx_c520_ooo_top #(
             end else if (p1_wb_valid && (p1_wb_pd == ps)) begin
                 cdb_ready_chk = 1'b1;
             end else if (p2_wb_valid && (p2_wb_pd == ps)) begin
+                cdb_ready_chk = 1'b1;
+            end else if (csr_wb_valid && (csr_wb_pd == ps)) begin
                 cdb_ready_chk = 1'b1;
             end else begin
                 cdb_ready_chk = 1'b0;
@@ -1163,12 +1169,14 @@ module fmx_c520_ooo_top #(
                 if (iq_valid_q[idx]) begin
                     if ((p0_wb_valid && p0_wb_pd != 6'd0 && iq_ps1[idx] == p0_wb_pd) ||
                         (p1_wb_valid && p1_wb_pd != 6'd0 && iq_ps1[idx] == p1_wb_pd) ||
-                        (p2_wb_valid && p2_wb_pd != 6'd0 && iq_ps1[idx] == p2_wb_pd)) begin
+                        (p2_wb_valid && p2_wb_pd != 6'd0 && iq_ps1[idx] == p2_wb_pd) ||
+                        (csr_wb_valid && iq_ps1[idx] == csr_wb_pd)) begin
                         iq_r1_q[idx] <= 1'b1;
                     end
                     if ((p0_wb_valid && p0_wb_pd != 6'd0 && iq_ps2[idx] == p0_wb_pd) ||
                         (p1_wb_valid && p1_wb_pd != 6'd0 && iq_ps2[idx] == p1_wb_pd) ||
-                        (p2_wb_valid && p2_wb_pd != 6'd0 && iq_ps2[idx] == p2_wb_pd)) begin
+                        (p2_wb_valid && p2_wb_pd != 6'd0 && iq_ps2[idx] == p2_wb_pd) ||
+                        (csr_wb_valid && iq_ps2[idx] == csr_wb_pd)) begin
                         iq_r2_q[idx] <= 1'b1;
                     end
                 end

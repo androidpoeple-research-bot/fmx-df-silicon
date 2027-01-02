@@ -599,14 +599,19 @@ module fmx_g216_gpu #(
                 end
 
                 DMA_WR_SHM_RD: begin
-                    // Wait one cycle for synchronous SRAM readback
+                    // Issue synchronous SRAM read when core is not using SHM
                     if ((core_state != ST_VLD_REQ) && (core_state != ST_VST_RUN)) begin
-                        noc_req_valid <= 1'b1;
-                        noc_req_we    <= 1'b1;
-                        noc_req_addr  <= dma_cur_ext;
-                        noc_req_wdata <= shm_rdata;
-                        dma_state     <= DMA_WR_REQ;
+                        dma_state <= DMA_WR_SHM_WAIT;
                     end
+                end
+
+                DMA_WR_SHM_WAIT: begin
+                    // Capture 1-cycle synchronous SRAM readback data
+                    noc_req_valid <= 1'b1;
+                    noc_req_we    <= 1'b1;
+                    noc_req_addr  <= dma_cur_ext;
+                    noc_req_wdata <= shm_rdata;
+                    dma_state     <= DMA_WR_REQ;
                 end
 
                 DMA_WR_REQ: begin
