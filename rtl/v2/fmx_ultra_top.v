@@ -643,7 +643,7 @@ module fmx_ultra_top #(
 
     assign btb_hit         = btb_valid[btb_rd_idx] && (btb_tag[btb_rd_idx] == btb_rd_tag);
     assign pht_taken       = pht[pht_rd_idx][1];
-    assign if1_pred_taken  = if1_ic_hit && btb_hit && (pht_taken || btb_is_ret[btb_rd_idx]);
+    assign if1_pred_taken  = if1_ic_hit && !if1_in_straddle && !((pc_q[2:1] == 2'b11) && if1_predec_is32b[3]) && btb_hit && (pht_taken || btb_is_ret[btb_rd_idx]);
     assign if1_pred_target = (btb_is_ret[btb_rd_idx] && (ras_sp != 3'd0))
                              ? ras_stack[ras_sp - 3'd1]
                              : btb_target[btb_rd_idx];
@@ -1082,7 +1082,7 @@ module fmx_ultra_top #(
     wire lsu_conflict  = (d0_is_load || d0_is_store) && (d1_is_load || d1_is_store);
 
     // Load-use hazard detection against EX1 loads (result ready in EX2)
-    wire [4:0] ex1_s0_ld_rd = (ex1_s0_valid && ex1_s0_is_load && ex1_s0_wr_gpr && (ex1_s0_rd != 5'd0)) ? ex1_s0_rd : 5'd0;
+    wire [4:0] ex1_s0_ld_rd = (ex1_s0_valid && (ex1_s0_is_load || ex1_s0_is_dsp_fpu || ex1_s0_is_csr) && ex1_s0_wr_gpr && (ex1_s0_rd != 5'd0)) ? ex1_s0_rd : 5'd0;
     wire [4:0] ex1_s1_ld_rd = (ex1_s1_valid && ex1_s1_is_load && ex1_s1_wr_gpr && (ex1_s1_rd != 5'd0)) ? ex1_s1_rd : 5'd0;
     wire s0_uses_rs1 = id_s0_valid && (s0_opc != OPC_LUI) && (s0_opc != OPC_AUIPC) && (s0_opc != OPC_JAL);
     wire s0_uses_rs2 = id_s0_valid && ((s0_opc == OPC_OP) || (s0_opc == OPC_STORE) || (s0_opc == OPC_BRANCH) ||
@@ -1101,40 +1101,83 @@ module fmx_ultra_top #(
     reg [31:0] dc_load_final;
 
     // 4R2W GPR read with full bypass from EX1/EX2 (including EX2 loads)/WB
-    function [31:0] fwd_gpr;
-        input [4:0]  rs;
-        input [31:0] rf_val;
-        begin
-            if (rs == 5'd0)
-                fwd_gpr = 32'd0;
-            else if (ex1_s1_valid && ex1_s1_wr_gpr && (ex1_s1_rd == rs) && !ex1_s1_is_load)
-                fwd_gpr = ex1_s1_alu_res;
-            else if (ex1_s0_valid && ex1_s0_wr_gpr && (ex1_s0_rd == rs) && !ex1_s0_is_load && !ex1_s0_is_dsp_fpu)
-                fwd_gpr = (ex1_s0_is_jal || ex1_s0_is_jalr) ? (ex1_s0_pc + (ex1_s0_is32b ? 32'd4 : 32'd2)) : ex1_s0_alu_res;
-            else if (ex2_s1_valid && ex2_s1_wr_gpr && (ex2_s1_rd == rs))
-                fwd_gpr = ex2_s1_is_load ? dc_load_final : ex2_s1_res;
-            else if (ex2_s0_valid && ex2_s0_wr_gpr && (ex2_s0_rd == rs))
-                fwd_gpr = ex2_s0_is_load ? dc_load_final : (ex2_s0_is_csr ? csr_rdata : (ex2_s0_is_dsp_fpu ? dsp_resp_data : ex2_s0_res));
-            else if (commit_s1_ok && wb_s1_wr_gpr && (wb_s1_rd == rs))
-                fwd_gpr = wb_s1_data;
-            else if (commit_s0_ok && wb_s0_wr_gpr && (wb_s0_rd == rs))
-                fwd_gpr = wb_s0_data;
-            else
-                fwd_gpr = rf_val;
-        end
-    endfunction
+    // Pure always @(*) (no module-scope reads inside Verilog-2005 functions -> 100% Icarus/Verilator equivalent)
+    wire        fwd_ex1_s1_en  = ex1_s1_valid && ex1_s1_wr_gpr && !ex1_s1_is_load;
+    wire        fwd_ex1_s0_en  = ex1_s0_valid && ex1_s0_wr_gpr && !ex1_s0_is_load && !ex1_s0_is_dsp_fpu && !ex1_s0_is_csr;
+    wire [31:0] fwd_ex1_s0_val = (ex1_s0_is_jal || ex1_s0_is_jalr) ? (ex1_s0_pc + (ex1_s0_is32b ? 32'd4 : 32'd2)) : ex1_s0_alu_res;
+    wire        fwd_ex2_s1_en  = ex2_s1_valid && ex2_s1_wr_gpr;
+    wire [31:0] fwd_ex2_s1_val = ex2_s1_is_load ? dc_load_final : ex2_s1_res;
+    wire        fwd_ex2_s0_en  = ex2_s0_valid && ex2_s0_wr_gpr;
+    wire [31:0] fwd_ex2_s0_val = ex2_s0_is_load ? dc_load_final : (ex2_s0_is_csr ? csr_rdata : (ex2_s0_is_dsp_fpu ? dsp_resp_data : ex2_s0_res));
+    wire        fwd_wb_s1_en   = commit_s1_ok && wb_s1_wr_gpr;
+    wire        fwd_wb_s0_en   = commit_s0_ok && wb_s0_wr_gpr;
+
+    reg [31:0] s0_rs1_fwd, s0_rs2_fwd, s0_rd_fwd;
+    reg [31:0] s1_op_a_val, s1_op_b_val, s1_op_c_val;
+
+    always @(*) begin
+        if (s0_rs1 == 5'd0)                                s0_rs1_fwd = 32'd0;
+        else if (fwd_ex1_s1_en && (ex1_s1_rd == s0_rs1))   s0_rs1_fwd = ex1_s1_alu_res;
+        else if (fwd_ex1_s0_en && (ex1_s0_rd == s0_rs1))   s0_rs1_fwd = fwd_ex1_s0_val;
+        else if (fwd_ex2_s1_en && (ex2_s1_rd == s0_rs1))   s0_rs1_fwd = fwd_ex2_s1_val;
+        else if (fwd_ex2_s0_en && (ex2_s0_rd == s0_rs1))   s0_rs1_fwd = fwd_ex2_s0_val;
+        else if (fwd_wb_s1_en  && (wb_s1_rd  == s0_rs1))   s0_rs1_fwd = wb_s1_data;
+        else if (fwd_wb_s0_en  && (wb_s0_rd  == s0_rs1))   s0_rs1_fwd = wb_s0_data;
+        else                                               s0_rs1_fwd = gpr[s0_rs1];
+
+        if (s0_rs2 == 5'd0)                                s0_rs2_fwd = 32'd0;
+        else if (fwd_ex1_s1_en && (ex1_s1_rd == s0_rs2))   s0_rs2_fwd = ex1_s1_alu_res;
+        else if (fwd_ex1_s0_en && (ex1_s0_rd == s0_rs2))   s0_rs2_fwd = fwd_ex1_s0_val;
+        else if (fwd_ex2_s1_en && (ex2_s1_rd == s0_rs2))   s0_rs2_fwd = fwd_ex2_s1_val;
+        else if (fwd_ex2_s0_en && (ex2_s0_rd == s0_rs2))   s0_rs2_fwd = fwd_ex2_s0_val;
+        else if (fwd_wb_s1_en  && (wb_s1_rd  == s0_rs2))   s0_rs2_fwd = wb_s1_data;
+        else if (fwd_wb_s0_en  && (wb_s0_rd  == s0_rs2))   s0_rs2_fwd = wb_s0_data;
+        else                                               s0_rs2_fwd = gpr[s0_rs2];
+
+        if (s0_rd == 5'd0)                                 s0_rd_fwd  = 32'd0;
+        else if (fwd_ex1_s1_en && (ex1_s1_rd == s0_rd))    s0_rd_fwd  = ex1_s1_alu_res;
+        else if (fwd_ex1_s0_en && (ex1_s0_rd == s0_rd))    s0_rd_fwd  = fwd_ex1_s0_val;
+        else if (fwd_ex2_s1_en && (ex2_s1_rd == s0_rd))    s0_rd_fwd  = fwd_ex2_s1_val;
+        else if (fwd_ex2_s0_en && (ex2_s0_rd == s0_rd))    s0_rd_fwd  = fwd_ex2_s0_val;
+        else if (fwd_wb_s1_en  && (wb_s1_rd  == s0_rd))    s0_rd_fwd  = wb_s1_data;
+        else if (fwd_wb_s0_en  && (wb_s0_rd  == s0_rd))    s0_rd_fwd  = wb_s0_data;
+        else                                               s0_rd_fwd  = gpr[s0_rd];
+
+        if (s1_rs1 == 5'd0)                                s1_op_a_val = 32'd0;
+        else if (fwd_ex1_s1_en && (ex1_s1_rd == s1_rs1))   s1_op_a_val = ex1_s1_alu_res;
+        else if (fwd_ex1_s0_en && (ex1_s0_rd == s1_rs1))   s1_op_a_val = fwd_ex1_s0_val;
+        else if (fwd_ex2_s1_en && (ex2_s1_rd == s1_rs1))   s1_op_a_val = fwd_ex2_s1_val;
+        else if (fwd_ex2_s0_en && (ex2_s0_rd == s1_rs1))   s1_op_a_val = fwd_ex2_s0_val;
+        else if (fwd_wb_s1_en  && (wb_s1_rd  == s1_rs1))   s1_op_a_val = wb_s1_data;
+        else if (fwd_wb_s0_en  && (wb_s0_rd  == s1_rs1))   s1_op_a_val = wb_s0_data;
+        else                                               s1_op_a_val = gpr[s1_rs1];
+
+        if (s1_rs2 == 5'd0)                                s1_op_b_val = 32'd0;
+        else if (fwd_ex1_s1_en && (ex1_s1_rd == s1_rs2))   s1_op_b_val = ex1_s1_alu_res;
+        else if (fwd_ex1_s0_en && (ex1_s0_rd == s1_rs2))   s1_op_b_val = fwd_ex1_s0_val;
+        else if (fwd_ex2_s1_en && (ex2_s1_rd == s1_rs2))   s1_op_b_val = fwd_ex2_s1_val;
+        else if (fwd_ex2_s0_en && (ex2_s0_rd == s1_rs2))   s1_op_b_val = fwd_ex2_s0_val;
+        else if (fwd_wb_s1_en  && (wb_s1_rd  == s1_rs2))   s1_op_b_val = wb_s1_data;
+        else if (fwd_wb_s0_en  && (wb_s0_rd  == s1_rs2))   s1_op_b_val = wb_s0_data;
+        else                                               s1_op_b_val = gpr[s1_rs2];
+
+        if (s1_rd == 5'd0)                                 s1_op_c_val = 32'd0;
+        else if (fwd_ex1_s1_en && (ex1_s1_rd == s1_rd))    s1_op_c_val = ex1_s1_alu_res;
+        else if (fwd_ex1_s0_en && (ex1_s0_rd == s1_rd))    s1_op_c_val = fwd_ex1_s0_val;
+        else if (fwd_ex2_s1_en && (ex2_s1_rd == s1_rd))    s1_op_c_val = fwd_ex2_s1_val;
+        else if (fwd_ex2_s0_en && (ex2_s0_rd == s1_rd))    s1_op_c_val = fwd_ex2_s0_val;
+        else if (fwd_wb_s1_en  && (wb_s1_rd  == s1_rd))    s1_op_c_val = wb_s1_data;
+        else if (fwd_wb_s0_en  && (wb_s0_rd  == s1_rd))    s1_op_c_val = wb_s0_data;
+        else                                               s1_op_c_val = gpr[s1_rd];
+    end
 
     wire [31:0] s0_op_a_val = (s0_opc == OPC_AUIPC) ? id_s0_pc :
                               (s0_opc == OPC_LUI)   ? 32'd0    :
                               (s0_opc == OPC_OP_FP) ? fpr[s0_rs1] :
-                              fwd_gpr(s0_rs1, gpr[s0_rs1]);
+                              s0_rs1_fwd;
     wire [31:0] s0_op_b_val = (s0_opc == OPC_OP_FP) ? fpr[s0_rs2] :
-                              fwd_gpr(s0_rs2, gpr[s0_rs2]);
-    wire [31:0] s0_op_c_val = fwd_gpr(s0_rd, gpr[s0_rd]); // Used for MACQ31/DOT4S8/BCHK_SPAN
-
-    wire [31:0] s1_op_a_val = fwd_gpr(s1_rs1, gpr[s1_rs1]);
-    wire [31:0] s1_op_b_val = fwd_gpr(s1_rs2, gpr[s1_rs2]);
-    wire [31:0] s1_op_c_val = fwd_gpr(s1_rd,  gpr[s1_rd]);
+                              s0_rs2_fwd;
+    wire [31:0] s0_op_c_val = s0_rd_fwd; // Used for MACQ31/DOT4S8/BCHK_SPAN
 
     // -------------------------------------------------------------------------
     // EX1 Stage: Branch Resolution, Mispredict Flush, Trap Detection
@@ -1551,8 +1594,8 @@ module fmx_ultra_top #(
                             3'd7: dc_data[dc_idx][255:224] <= dc_wr_merged;
                         endcase
                     end
-                end else if (!dc_hit) begin
-                    // D$ load miss -> check 2-entry MSHR for coalescing hit!
+                end else if (!mem_req_is_we && !dc_hit) begin
+                    // D$ load miss ONLY (never allocate fill MSHR on a stalled store!) -> check 2-entry MSHR
                     if (mshr_valid[0] && (mshr_line_addr[0] == req_line_addr)) begin
                         mshr_sec_valid[0] <= 1'b1;
                         mshr_sec_store[0] <= 1'b0;
